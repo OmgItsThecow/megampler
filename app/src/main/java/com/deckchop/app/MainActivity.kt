@@ -19,6 +19,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Piano
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -32,6 +33,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.deckchop.app.audio.DeckAudioEngine
+import com.deckchop.app.audio.DeckState
 import com.deckchop.app.midi.MidiControlTarget
 import com.deckchop.app.midi.MidiUiState
 import com.deckchop.app.ui.*
@@ -51,21 +54,25 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun DeckChopApp(vm: DeckViewModel = viewModel()) {
     val context = LocalContext.current
-    val deck by vm.deckState.collectAsState()
+    val deckA by vm.deckAState.collectAsState()
+    val deckB by vm.deckBState.collectAsState()
+    val crossfader by vm.crossfader.collectAsState()
+    val activeMidiDeck by vm.activeMidiDeck.collectAsState()
     val midi by vm.midiState.collectAsState()
     val isLoading by vm.isLoading.collectAsState()
     val statusMessage by vm.statusMessage.collectAsState()
 
+    var selectedDeckTab by remember { mutableIntStateOf(0) } // 0 = Deck A, 1 = Deck B
     var showMidiDialog by remember { mutableStateOf(false) }
-    var setChopMode by remember { mutableStateOf(false) }
-    var padToExport by remember { mutableIntStateOf(0) }
+    var deckToLoad by remember { mutableIntStateOf(0) }
+    var padToExport by remember { mutableStateOf(0 to 0) } // deckIndex to padIndex
 
     val audioPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
             val name = getFileName(context, uri) ?: "Audio Track"
-            vm.loadAudioUri(uri, name)
+            vm.loadAudioUri(deckToLoad, uri, name)
         }
     }
 
@@ -73,7 +80,7 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
         contract = ActivityResultContracts.CreateDocument("audio/wav")
     ) { uri: Uri? ->
         if (uri != null) {
-            vm.exportPadWav(padToExport, uri)
+            vm.exportPadWav(padToExport.first, padToExport.second, uri)
         }
     }
 
@@ -100,41 +107,27 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
                     fontFamily = FontFamily.Monospace
                 )
                 Text(
-                    text = midi.connectedDeviceName?.let { "MIDI: $it" } ?: "MIDI: No device",
+                    text = midi.connectedDeviceName?.let { "MIDI: $it (Deck ${if (activeMidiDeck == 0) "A" else "B"})" }
+                        ?: "Modo Táctil + MIDI",
                     color = if (midi.connectedDeviceName != null) CdjGreen else Color.Gray,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = { showMidiDialog = true },
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CdjCyan),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                ) {
-                    Icon(Icons.Default.Piano, contentDescription = "MIDI", modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("MIDI", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                }
-
-                Button(
-                    onClick = { audioPicker.launch(arrayOf("audio/*")) },
-                    colors = ButtonDefaults.buttonColors(containerColor = CdjCyan, contentColor = Color.Black),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Icon(Icons.Default.FolderOpen, contentDescription = "Load", modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("LOAD", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                }
+            OutlinedButton(
+                onClick = { showMidiDialog = true },
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = CdjCyan),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Default.Piano, contentDescription = "MIDI", modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("MIDI", fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
         }
 
         if (isLoading) {
-            LinearProgressIndicator(
-                modifier = Modifier.fillMaxWidth(),
-                color = CdjCyan
-            )
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = CdjCyan)
         }
 
         statusMessage?.let { msg ->
@@ -154,6 +147,126 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
             }
         }
 
+        // Dual-Deck Selector + Crossfader Mixer Bar
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(CdjPanel, RoundedCornerShape(10.dp))
+                .border(1.dp, CdjBorder, RoundedCornerShape(10.dp))
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        selectedDeckTab = 0
+                        vm.setActiveMidiDeck(0)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (selectedDeckTab == 0) CdjCyan else Color(0xFF23283B),
+                        contentColor = if (selectedDeckTab == 0) Color.Black else Color.White
+                    ),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = if (deckA.isPlaying) "DECK A ▶" else "DECK A",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                Button(
+                    onClick = {
+                        selectedDeckTab = 1
+                        vm.setActiveMidiDeck(1)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (selectedDeckTab == 1) CdjOrange else Color(0xFF23283B),
+                        contentColor = if (selectedDeckTab == 1) Color.Black else Color.White
+                    ),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = if (deckB.isPlaying) "DECK B ▶" else "DECK B",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+
+            // Crossfader A <-> B
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("A", color = CdjCyan, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                Slider(
+                    value = crossfader,
+                    onValueChange = { vm.setCrossfader(it) },
+                    valueRange = 0f..1f,
+                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = CdjCyan),
+                    modifier = Modifier.weight(1f).height(28.dp)
+                )
+                Text("B", color = CdjOrange, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            }
+        }
+
+        // Active Deck View (Touch & MIDI)
+        val currentDeck = if (selectedDeckTab == 0) deckA else deckB
+        val currentEngine = if (selectedDeckTab == 0) vm.deckA else vm.deckB
+        val accentColor = if (selectedDeckTab == 0) CdjCyan else CdjOrange
+
+        DeckPanel(
+            deckIndex = selectedDeckTab,
+            deck = currentDeck,
+            engine = currentEngine,
+            accentColor = accentColor,
+            onLoadClick = {
+                deckToLoad = selectedDeckTab
+                audioPicker.launch(arrayOf("audio/*"))
+            },
+            onVolumeChange = { vm.setDeckVolume(selectedDeckTab, it) },
+            onExportPad = { padIdx ->
+                padToExport = selectedDeckTab to padIdx
+                val deckLetter = if (selectedDeckTab == 0) "A" else "B"
+                wavExporter.launch("megampler_deck${deckLetter}_pad${padIdx + 1}.wav")
+            }
+        )
+    }
+
+    if (showMidiDialog) {
+        MidiConfigDialog(
+            midiState = midi,
+            activeMidiDeck = activeMidiDeck,
+            onSelectMidiDeck = { vm.setActiveMidiDeck(it) },
+            onRefresh = { vm.midiManager.refreshDevices() },
+            onSelectDevice = { vm.midiManager.connectDeviceByIndex(it) },
+            onStartLearn = { vm.midiManager.startMidiLearn(it) },
+            onDismiss = {
+                vm.midiManager.startMidiLearn(null)
+                showMidiDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+fun DeckPanel(
+    deckIndex: Int,
+    deck: DeckState,
+    engine: DeckAudioEngine,
+    accentColor: Color,
+    onLoadClick: () -> Unit,
+    onVolumeChange: (Float) -> Unit,
+    onExportPad: (Int) -> Unit
+) {
+    var setChopMode by remember { mutableStateOf(false) }
+    var selectedPadForSave by remember { mutableIntStateOf(0) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         // Track Info & Waveform
         Column(
             modifier = Modifier
@@ -169,23 +282,25 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = deck.title,
+                    text = "DECK ${if (deckIndex == 0) "A" else "B"}: ${deck.title}",
                     color = Color.White,
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
                 Spacer(Modifier.width(8.dp))
-                val pitchPct = ((deck.pitchRate - 1.0f) * 100f)
-                Text(
-                    text = String.format(Locale.US, "%+.1f%%", pitchPct),
-                    color = CdjOrange,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace
-                )
+                Button(
+                    onClick = onLoadClick,
+                    colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = Color.Black),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = "Cargar", modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("CARGAR", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
             }
 
             WaveformDisplay(
@@ -196,7 +311,7 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
                 loopEnabled = deck.loopEnabled,
                 loopStart = deck.loopStartSample,
                 loopEnd = deck.loopEndSample,
-                onSeekFraction = { vm.audioEngine.seekToFraction(it) }
+                onSeekFraction = { engine.seekToFraction(it) }
             )
 
             Row(
@@ -204,22 +319,20 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 val curMs = if (deck.sampleRate > 0) (deck.positionSamples.toLong() * 1000L) / deck.sampleRate else 0L
+                val pitchPct = ((deck.pitchRate - 1.0f) * 100f)
+                Text(formatTime(curMs), color = accentColor, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                 Text(
-                    text = formatTime(curMs),
-                    color = CdjCyan,
+                    text = String.format(Locale.US, "PITCH %+.1f%%", pitchPct),
+                    color = CdjOrange,
                     fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace
                 )
-                Text(
-                    text = formatTime(deck.durationMs),
-                    color = Color.Gray,
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace
-                )
+                Text(formatTime(deck.durationMs), color = Color.Gray, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
             }
         }
 
-        // CDJ Platter + Transport + Pitch/Vol
+        // CDJ Platter + Touch Transport + Pitch/Vol
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -237,24 +350,24 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
                     isPlaying = deck.isPlaying,
                     positionSamples = deck.positionSamples,
                     sampleRate = deck.sampleRate,
-                    onJogScratch = { vm.audioEngine.jogScratch(it) }
+                    onJogScratch = { engine.jogScratch(it) }
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = { vm.audioEngine.cue() },
+                        onClick = { engine.cue() },
                         colors = ButtonDefaults.buttonColors(containerColor = CdjOrange, contentColor = Color.Black),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
                     ) {
                         Text("CUE", fontWeight = FontWeight.ExtraBold, fontSize = 13.sp)
                     }
                     Button(
-                        onClick = { vm.audioEngine.togglePlayPause() },
+                        onClick = { engine.togglePlayPause() },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (deck.isPlaying) CdjGreen else Color(0xFF2A3147),
                             contentColor = if (deck.isPlaying) Color.Black else Color.White
                         ),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
                     ) {
                         Text(
                             if (deck.isPlaying) "PAUSE" else "PLAY",
@@ -274,33 +387,33 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
                 Text("PITCH (±16%)", color = Color.Gray, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                 Slider(
                     value = deck.pitchRate,
-                    onValueChange = { vm.audioEngine.setPitchRate(it) },
+                    onValueChange = { engine.setPitchRate(it) },
                     valueRange = 0.84f..1.16f,
                     colors = SliderDefaults.colors(thumbColor = CdjOrange, activeTrackColor = CdjOrange)
                 )
                 TextButton(
-                    onClick = { vm.audioEngine.setPitchRate(1.0f) },
+                    onClick = { engine.setPitchRate(1.0f) },
                     contentPadding = PaddingValues(0.dp),
                     modifier = Modifier.height(24.dp)
                 ) {
                     Text("RESET PITCH", color = CdjOrange, fontSize = 10.sp)
                 }
 
-                Text("MASTER VOL", color = Color.Gray, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Text("VOLUMEN DECK", color = Color.Gray, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                 Slider(
                     value = deck.masterVolume,
-                    onValueChange = { vm.audioEngine.setMasterVolume(it) },
+                    onValueChange = onVolumeChange,
                     valueRange = 0f..1f,
-                    colors = SliderDefaults.colors(thumbColor = CdjCyan, activeTrackColor = CdjCyan)
+                    colors = SliderDefaults.colors(thumbColor = accentColor, activeTrackColor = accentColor)
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    SmallDeckButton("IN") { vm.audioEngine.setLoopIn() }
-                    SmallDeckButton("OUT") { vm.audioEngine.setLoopOut() }
+                    SmallDeckButton("IN") { engine.setLoopIn() }
+                    SmallDeckButton("OUT") { engine.setLoopOut() }
                     SmallDeckButton(
                         text = if (deck.loopEnabled) "LOOP ON" else "LOOP",
                         active = deck.loopEnabled
-                    ) { vm.audioEngine.toggleLoop() }
+                    ) { engine.toggleLoop() }
                 }
             }
         }
@@ -315,8 +428,8 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "STEM ISOLATOR (SEPARATE BANDS)",
-                color = CdjCyan,
+                text = "SEPARADOR DE BANDAS (STEMS)",
+                color = accentColor,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace
@@ -329,30 +442,30 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
                     label = "LOW / BASS",
                     gain = deck.lowGain,
                     isKilled = deck.lowKill,
-                    onGainChange = { vm.audioEngine.setLowGain(it) },
-                    onToggleKill = { vm.audioEngine.toggleLowKill() },
+                    onGainChange = { engine.setLowGain(it) },
+                    onToggleKill = { engine.toggleLowKill() },
                     modifier = Modifier.weight(1f)
                 )
                 StemBandControl(
                     label = "MID / VOCAL",
                     gain = deck.midGain,
                     isKilled = deck.midKill,
-                    onGainChange = { vm.audioEngine.setMidGain(it) },
-                    onToggleKill = { vm.audioEngine.toggleMidKill() },
+                    onGainChange = { engine.setMidGain(it) },
+                    onToggleKill = { engine.toggleMidKill() },
                     modifier = Modifier.weight(1f)
                 )
                 StemBandControl(
                     label = "HIGH / HATS",
                     gain = deck.highGain,
                     isKilled = deck.highKill,
-                    onGainChange = { vm.audioEngine.setHighGain(it) },
-                    onToggleKill = { vm.audioEngine.toggleHighKill() },
+                    onGainChange = { engine.setHighGain(it) },
+                    onToggleKill = { engine.toggleHighKill() },
                     modifier = Modifier.weight(1f)
                 )
             }
         }
 
-        // Chop Pads Section
+        // Chop Pads + Save Chopped Audio
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -368,26 +481,26 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
             ) {
                 Text(
                     text = "CHOP PADS",
-                    color = CdjCyan,
+                    color = accentColor,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    SmallDeckButton("AUTO =") { vm.audioEngine.autoChopEqual(8) }
-                    SmallDeckButton("TRANSIENTS") { vm.audioEngine.autoChopTransients(8) }
+                    SmallDeckButton("AUTO =") { engine.autoChopEqual(8) }
+                    SmallDeckButton("TRANSIENTS") { engine.autoChopTransients(8) }
                     SmallDeckButton(
                         text = if (deck.gateMode) "SLICE" else "1-SHOT",
                         active = deck.gateMode
-                    ) { vm.audioEngine.toggleGateMode() }
+                    ) { engine.toggleGateMode() }
                     SmallDeckButton(
-                        text = if (setChopMode) "SET: ON" else "SET",
+                        text = if (setChopMode) "MARCAR: ON" else "MARCAR",
                         active = setChopMode
                     ) { setChopMode = !setChopMode }
                 }
             }
 
-            // 2x4 Grid
+            // 2x4 Touch Pads
             for (row in 0 until 2) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -412,11 +525,12 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
                                     shape = RoundedCornerShape(8.dp)
                                 )
                                 .clickable {
+                                    selectedPadForSave = idx
                                     if (setChopMode) {
-                                        vm.audioEngine.setChopAtPlayhead(idx)
+                                        engine.setChopAtPlayhead(idx)
                                         setChopMode = false
                                     } else {
-                                        vm.audioEngine.triggerPad(idx)
+                                        engine.triggerPad(idx)
                                     }
                                 }
                                 .padding(6.dp),
@@ -430,36 +544,34 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
                                     fontWeight = FontWeight.ExtraBold,
                                     fontFamily = FontFamily.Monospace
                                 )
-                                Text(
-                                    text = if (setChopMode) "TAP TO SET" else "EXPORT",
-                                    color = Color.LightGray,
-                                    fontSize = 9.sp,
-                                    modifier = Modifier.clickable {
-                                        if (!setChopMode) {
-                                            padToExport = idx
-                                            wavExporter.launch("chop_pad_${idx + 1}.wav")
-                                        }
-                                    }
-                                )
+                                if (setChopMode) {
+                                    Text("TOCAR AQUÍ", color = Color.White, fontSize = 9.sp)
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-    }
 
-    if (showMidiDialog) {
-        MidiConfigDialog(
-            midiState = midi,
-            onRefresh = { vm.midiManager.refreshDevices() },
-            onSelectDevice = { vm.midiManager.connectDeviceByIndex(it) },
-            onStartLearn = { vm.midiManager.startMidiLearn(it) },
-            onDismiss = {
-                vm.midiManager.startMidiLearn(null)
-                showMidiDialog = false
+            // Dedicated Save Chopped Audio Button
+            Button(
+                onClick = { onExportPad(selectedPadForSave) },
+                enabled = deck.isLoaded,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CdjGreen,
+                    contentColor = Color.Black
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Save, contentDescription = "Guardar", modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "GUARDAR AUDIO CHOPEADO (PAD ${selectedPadForSave + 1} .WAV)",
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 12.sp
+                )
             }
-        )
+        }
     }
 }
 
@@ -488,6 +600,8 @@ fun SmallDeckButton(
 @Composable
 fun MidiConfigDialog(
     midiState: MidiUiState,
+    activeMidiDeck: Int,
+    onSelectMidiDeck: (Int) -> Unit,
     onRefresh: () -> Unit,
     onSelectDevice: (Int) -> Unit,
     onStartLearn: (MidiControlTarget) -> Unit,
@@ -497,12 +611,20 @@ fun MidiConfigDialog(
         onDismissRequest = onDismiss,
         containerColor = CdjPanel,
         title = {
-            Text("MIDI Controller & Learn", color = CdjCyan, fontWeight = FontWeight.Bold)
+            Text("Controlador MIDI & Learn", color = CdjCyan, fontWeight = FontWeight.Bold)
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SmallDeckButton("MIDI -> DECK A", active = activeMidiDeck == 0) { onSelectMidiDeck(0) }
+                    SmallDeckButton("MIDI -> DECK B", active = activeMidiDeck == 1) { onSelectMidiDeck(1) }
+                }
+
                 Text(
-                    text = "Last event: ${midiState.lastMidiEvent}",
+                    text = "Último evento: ${midiState.lastMidiEvent}",
                     color = CdjGreen,
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace
@@ -513,14 +635,14 @@ fun MidiConfigDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Devices (${midiState.availableDevices.size})", color = Color.White, fontSize = 13.sp)
+                    Text("Dispositivos (${midiState.availableDevices.size})", color = Color.White, fontSize = 13.sp)
                     TextButton(onClick = onRefresh) {
-                        Text("REFRESH", color = CdjCyan, fontSize = 11.sp)
+                        Text("ACTUALIZAR", color = CdjCyan, fontSize = 11.sp)
                     }
                 }
 
                 if (midiState.availableDevices.isEmpty()) {
-                    Text("Connect a USB or Bluetooth MIDI controller.", color = Color.Gray, fontSize = 12.sp)
+                    Text("Conecta un controlador MIDI por USB o Bluetooth.", color = Color.Gray, fontSize = 12.sp)
                 } else {
                     midiState.availableDevices.forEachIndexed { idx, name ->
                         OutlinedButton(
@@ -533,9 +655,9 @@ fun MidiConfigDialog(
                 }
 
                 HorizontalDivider(color = CdjBorder)
-                Text("Tap a control, then move a knob/pad on your MIDI device:", color = Color.LightGray, fontSize = 11.sp)
+                Text("Toca una función y mueve un knob/pad en tu MIDI:", color = Color.LightGray, fontSize = 11.sp)
 
-                LazyColumn(modifier = Modifier.height(180.dp)) {
+                LazyColumn(modifier = Modifier.height(160.dp)) {
                     items(MidiControlTarget.entries) { target ->
                         val isLearning = midiState.learningTarget == target
                         Row(
@@ -548,7 +670,7 @@ fun MidiConfigDialog(
                         ) {
                             Text(target.displayName, color = Color.White, fontSize = 12.sp)
                             Text(
-                                text = if (isLearning) "WAITING..." else "LEARN",
+                                text = if (isLearning) "ESPERANDO..." else "ASIGNAR",
                                 color = if (isLearning) CdjOrange else CdjCyan,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
@@ -560,7 +682,7 @@ fun MidiConfigDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) {
-                Text("CLOSE", color = CdjCyan)
+                Text("CERRAR", color = CdjCyan)
             }
         }
     )
