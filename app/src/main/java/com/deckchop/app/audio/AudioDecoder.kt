@@ -7,8 +7,6 @@ import android.media.MediaFormat
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.max
@@ -24,104 +22,119 @@ data class DecodedAudio(
 
 object AudioDecoder {
 
+    /**
+     * Memory-efficient decoder: downmixes to mono on-the-fly into a growable ShortArray
+     * so low-RAM devices never hold duplicate stereo ByteArray + ShortArray buffers.
+     */
     suspend fun decode(context: Context, uri: Uri, title: String): DecodedAudio = withContext(Dispatchers.IO) {
         val extractor = MediaExtractor()
-        extractor.setDataSource(context, uri, null)
+        var codec: MediaCodec? = null
+        try {
+            extractor.setDataSource(context, uri, null)
 
-        var audioTrackIndex = -1
-        var format: MediaFormat? = null
-        for (i in 0 until extractor.trackCount) {
-            val trackFormat = extractor.getTrackFormat(i)
-            val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: ""
-            if (mime.startsWith("audio/")) {
-                audioTrackIndex = i
-                format = trackFormat
-                break
+            var audioTrackIndex = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val trackFormat = extractor.getTrackFormat(i)
+                val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    format = trackFormat
+                    break
+                }
             }
-        }
 
-        require(audioTrackIndex >= 0 && format != null) { "No audio track found in file" }
-        extractor.selectTrack(audioTrackIndex)
+            require(audioTrackIndex >= 0 && format != null) { "No audio track found in file" }
+            extractor.selectTrack(audioTrackIndex)
 
-        val mime = format.getString(MediaFormat.KEY_MIME)!!
-        val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            val mime = format.getString(MediaFormat.KEY_MIME)!!
+            val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
 
-        val codec = MediaCodec.createDecoderByType(mime)
-        codec.configure(format, null, null, 0)
-        codec.start()
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(format, null, null, 0)
+            codec.start()
 
-        val outputStream = ByteArrayOutputStream()
-        val bufferInfo = MediaCodec.BufferInfo()
-        var inputDone = false
-        var outputDone = false
+            // Estimate capacity (~30s initial) and grow dynamically
+            var monoBuffer = ShortArray(sampleRate * 30)
+            var monoCount = 0
 
-        while (!outputDone) {
-            if (!inputDone) {
-                val inputIndex = codec.dequeueInputBuffer(10_000)
-                if (inputIndex >= 0) {
-                    val inputBuffer = codec.getInputBuffer(inputIndex)!!
-                    val sampleSize = extractor.readSampleData(inputBuffer, 0)
-                    if (sampleSize < 0) {
-                        codec.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        inputDone = true
-                    } else {
-                        codec.queueInputBuffer(inputIndex, 0, sampleSize, extractor.sampleTime, 0)
-                        extractor.advance()
+            val bufferInfo = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+
+            while (!outputDone) {
+                if (!inputDone) {
+                    val inputIndex = codec.dequeueInputBuffer(10_000)
+                    if (inputIndex >= 0) {
+                        val inputBuffer = codec.getInputBuffer(inputIndex)!!
+                        val sampleSize = extractor.readSampleData(inputBuffer, 0)
+                        if (sampleSize < 0) {
+                            codec.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            codec.queueInputBuffer(inputIndex, 0, sampleSize, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                val outputIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000)
+                if (outputIndex >= 0) {
+                    val outputBuffer = codec.getOutputBuffer(outputIndex)!!
+                    if (bufferInfo.size > 0) {
+                        outputBuffer.position(bufferInfo.offset)
+                        outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
+                        val shortBuf = outputBuffer.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                        val totalShorts = shortBuf.remaining()
+                        val frames = totalShorts / channels
+
+                        if (monoCount + frames > monoBuffer.size) {
+                            val newCap = max(monoBuffer.size * 2, monoCount + frames)
+                            monoBuffer = monoBuffer.copyOf(newCap)
+                        }
+
+                        if (channels == 1) {
+                            shortBuf.get(monoBuffer, monoCount, frames)
+                            monoCount += frames
+                        } else {
+                            for (f in 0 until frames) {
+                                var sum = 0
+                                for (ch in 0 until channels) {
+                                    sum += shortBuf.get()
+                                }
+                                monoBuffer[monoCount++] = (sum / channels).toShort()
+                            }
+                        }
+                    }
+                    codec.releaseOutputBuffer(outputIndex, false)
+                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        outputDone = true
                     }
                 }
             }
 
-            val outputIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000)
-            if (outputIndex >= 0) {
-                val outputBuffer = codec.getOutputBuffer(outputIndex)!!
-                if (bufferInfo.size > 0) {
-                    val chunk = ByteArray(bufferInfo.size)
-                    outputBuffer.position(bufferInfo.offset)
-                    outputBuffer.get(chunk)
-                    outputStream.write(chunk)
-                }
-                codec.releaseOutputBuffer(outputIndex, false)
-                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                    outputDone = true
-                }
-            }
+            val finalSamples = if (monoCount == monoBuffer.size) monoBuffer else monoBuffer.copyOf(monoCount)
+            val durationMs = (finalSamples.size.toLong() * 1000L) / sampleRate
+            val waveformPeaks = computeWaveformPeaks(finalSamples, targetBuckets = 240)
+
+            DecodedAudio(
+                samples = finalSamples,
+                sampleRate = sampleRate,
+                channels = 1,
+                durationMs = durationMs,
+                waveformPeaks = waveformPeaks,
+                title = title
+            )
+        } finally {
+            try {
+                codec?.stop()
+                codec?.release()
+            } catch (_: Exception) { }
+            try {
+                extractor.release()
+            } catch (_: Exception) { }
         }
-
-        codec.stop()
-        codec.release()
-        extractor.release()
-
-        val rawBytes = outputStream.toByteArray()
-        val shortCount = rawBytes.size / 2
-        val allSamples = ShortArray(shortCount)
-        ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(allSamples)
-
-        // Convert to mono for unified CDJ/chop processing if stereo, or keep mono
-        val monoSamples = if (channels >= 2) {
-            val frames = shortCount / channels
-            ShortArray(frames) { frame ->
-                var sum = 0
-                for (ch in 0 until channels) {
-                    sum += allSamples[frame * channels + ch]
-                }
-                (sum / channels).toShort()
-            }
-        } else {
-            allSamples
-        }
-
-        val durationMs = (monoSamples.size.toLong() * 1000L) / sampleRate
-        val waveformPeaks = computeWaveformPeaks(monoSamples, targetBuckets = 300)
-
-        DecodedAudio(
-            samples = monoSamples,
-            sampleRate = sampleRate,
-            channels = 1,
-            durationMs = durationMs,
-            waveformPeaks = waveformPeaks,
-            title = title
-        )
     }
 
     private fun computeWaveformPeaks(samples: ShortArray, targetBuckets: Int): FloatArray {

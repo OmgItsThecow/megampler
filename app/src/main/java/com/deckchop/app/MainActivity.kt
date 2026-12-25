@@ -1,5 +1,6 @@
 package com.deckchop.app
 
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -26,6 +27,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -84,13 +86,14 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
         }
     }
 
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(CdjBg)
-            .padding(12.dp)
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         // Top Header
         Row(
@@ -147,94 +150,149 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
             }
         }
 
-        // Dual-Deck Selector + Crossfader Mixer Bar
-        Column(
+        // Crossfader A <-> B (always visible)
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(CdjPanel, RoundedCornerShape(10.dp))
-                .border(1.dp, CdjBorder, RoundedCornerShape(10.dp))
-                .padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .background(CdjPanel, RoundedCornerShape(8.dp))
+                .border(1.dp, CdjBorder, RoundedCornerShape(8.dp))
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = {
-                        selectedDeckTab = 0
-                        vm.setActiveMidiDeck(0)
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (selectedDeckTab == 0) CdjCyan else Color(0xFF23283B),
-                        contentColor = if (selectedDeckTab == 0) Color.Black else Color.White
-                    ),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(
-                        text = if (deckA.isPlaying) "DECK A ▶" else "DECK A",
-                        fontWeight = FontWeight.ExtraBold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-                Button(
-                    onClick = {
-                        selectedDeckTab = 1
-                        vm.setActiveMidiDeck(1)
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (selectedDeckTab == 1) CdjOrange else Color(0xFF23283B),
-                        contentColor = if (selectedDeckTab == 1) Color.Black else Color.White
-                    ),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(
-                        text = if (deckB.isPlaying) "DECK B ▶" else "DECK B",
-                        fontWeight = FontWeight.ExtraBold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-            }
-
-            // Crossfader A <-> B
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text("A", color = CdjCyan, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                Slider(
-                    value = crossfader,
-                    onValueChange = { vm.setCrossfader(it) },
-                    valueRange = 0f..1f,
-                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = CdjCyan),
-                    modifier = Modifier.weight(1f).height(28.dp)
-                )
-                Text("B", color = CdjOrange, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-            }
+            Text("A", color = CdjCyan, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            Slider(
+                value = crossfader,
+                onValueChange = { vm.setCrossfader(it) },
+                valueRange = 0f..1f,
+                colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = CdjCyan),
+                modifier = Modifier.weight(1f).height(26.dp)
+            )
+            Text("B", color = CdjOrange, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
         }
 
-        // Active Deck View (Touch & MIDI)
-        val currentDeck = if (selectedDeckTab == 0) deckA else deckB
-        val currentEngine = if (selectedDeckTab == 0) vm.deckA else vm.deckB
-        val accentColor = if (selectedDeckTab == 0) CdjCyan else CdjOrange
-
-        DeckPanel(
-            deckIndex = selectedDeckTab,
-            deck = currentDeck,
-            engine = currentEngine,
-            accentColor = accentColor,
-            onLoadClick = {
-                deckToLoad = selectedDeckTab
-                audioPicker.launch(arrayOf("audio/*"))
-            },
-            onVolumeChange = { vm.setDeckVolume(selectedDeckTab, it) },
-            onExportPad = { padIdx ->
-                padToExport = selectedDeckTab to padIdx
-                val deckLetter = if (selectedDeckTab == 0) "A" else "B"
-                wavExporter.launch("megampler_deck${deckLetter}_pad${padIdx + 1}.wav")
+        if (isLandscape) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    DeckPanel(
+                        deckIndex = 0,
+                        deck = deckA,
+                        engine = vm.deckA,
+                        accentColor = CdjCyan,
+                        onLoadClick = {
+                            deckToLoad = 0
+                            audioPicker.launch(arrayOf("audio/*"))
+                        },
+                        onVolumeChange = { vm.setDeckVolume(0, it) },
+                        onExportPad = { padIdx ->
+                            padToExport = 0 to padIdx
+                            wavExporter.launch("megampler_deckA_pad${padIdx + 1}.wav")
+                        }
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    DeckPanel(
+                        deckIndex = 1,
+                        deck = deckB,
+                        engine = vm.deckB,
+                        accentColor = CdjOrange,
+                        onLoadClick = {
+                            deckToLoad = 1
+                            audioPicker.launch(arrayOf("audio/*"))
+                        },
+                        onVolumeChange = { vm.setDeckVolume(1, it) },
+                        onExportPad = { padIdx ->
+                            padToExport = 1 to padIdx
+                            wavExporter.launch("megampler_deckB_pad${padIdx + 1}.wav")
+                        }
+                    )
+                }
             }
-        )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            selectedDeckTab = 0
+                            vm.setActiveMidiDeck(0)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (selectedDeckTab == 0) CdjCyan else Color(0xFF23283B),
+                            contentColor = if (selectedDeckTab == 0) Color.Black else Color.White
+                        ),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = if (deckA.isPlaying) "DECK A ▶" else "DECK A",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            selectedDeckTab = 1
+                            vm.setActiveMidiDeck(1)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (selectedDeckTab == 1) CdjOrange else Color(0xFF23283B),
+                            contentColor = if (selectedDeckTab == 1) Color.Black else Color.White
+                        ),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = if (deckB.isPlaying) "DECK B ▶" else "DECK B",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+
+                val currentDeck = if (selectedDeckTab == 0) deckA else deckB
+                val currentEngine = if (selectedDeckTab == 0) vm.deckA else vm.deckB
+                val accentColor = if (selectedDeckTab == 0) CdjCyan else CdjOrange
+
+                DeckPanel(
+                    deckIndex = selectedDeckTab,
+                    deck = currentDeck,
+                    engine = currentEngine,
+                    accentColor = accentColor,
+                    onLoadClick = {
+                        deckToLoad = selectedDeckTab
+                        audioPicker.launch(arrayOf("audio/*"))
+                    },
+                    onVolumeChange = { vm.setDeckVolume(selectedDeckTab, it) },
+                    onExportPad = { padIdx ->
+                        padToExport = selectedDeckTab to padIdx
+                        val deckLetter = if (selectedDeckTab == 0) "A" else "B"
+                        wavExporter.launch("megampler_deck${deckLetter}_pad${padIdx + 1}.wav")
+                    }
+                )
+            }
+        }
     }
 
     if (showMidiDialog) {
