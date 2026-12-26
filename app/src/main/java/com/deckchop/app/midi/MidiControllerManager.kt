@@ -6,11 +6,15 @@ import android.media.midi.MidiDeviceInfo
 import android.media.midi.MidiManager
 import android.media.midi.MidiOutputPort
 import android.media.midi.MidiReceiver
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.util.concurrent.atomic.AtomicReference
 
 enum class MidiControlTarget(val displayName: String) {
     PLAY_PAUSE("Play / Pause"),
@@ -31,14 +35,15 @@ enum class MidiControlTarget(val displayName: String) {
     PAD_8("Chop Pad 8")
 }
 
+@Immutable
 data class MidiMessageKey(val isNote: Boolean, val number: Int)
 
+@Immutable
 data class MidiUiState(
     val isMidiSupported: Boolean = true,
     val availableDevices: List<String> = emptyList(),
     val connectedDeviceName: String? = null,
     val learningTarget: MidiControlTarget? = null,
-    val lastMidiEvent: String = "No MIDI activity",
     val mappings: Map<MidiMessageKey, MidiControlTarget> = defaultMappings()
 )
 
@@ -61,6 +66,15 @@ private fun defaultMappings(): Map<MidiMessageKey, MidiControlTarget> = mapOf(
     MidiMessageKey(isNote = false, number = 17) to MidiControlTarget.HIGH_GAIN
 )
 
+private fun buildLookupTable(mappings: Map<MidiMessageKey, MidiControlTarget>): Array<MidiControlTarget?> {
+    val table = arrayOfNulls<MidiControlTarget>(256)
+    for ((key, target) in mappings) {
+        val slot = (if (key.isNote) 128 else 0) + (key.number and 0x7F)
+        table[slot] = target
+    }
+    return table
+}
+
 class MidiControllerManager(
     context: Context,
     private val onControlTriggered: (target: MidiControlTarget, value: Int) -> Unit
@@ -70,6 +84,14 @@ class MidiControllerManager(
 
     private val _state = MutableStateFlow(MidiUiState(isMidiSupported = midiManager != null))
     val state: StateFlow<MidiUiState> = _state.asStateFlow()
+
+    // Decoupled high-frequency event monitor (only populated when MIDI dialog is open)
+    private val _lastMidiEvent = MutableStateFlow("No MIDI activity")
+    val lastMidiEvent: StateFlow<String> = _lastMidiEvent.asStateFlow()
+
+    @Volatile private var monitorEvents: Boolean = false
+    @Volatile private var learningTargetFast: MidiControlTarget? = null
+    private val fastLookup = AtomicReference(buildLookupTable(_state.value.mappings))
 
     private var currentDevice: MidiDevice? = null
     private var currentOutputPort: MidiOutputPort? = null
@@ -99,16 +121,24 @@ class MidiControllerManager(
         }
     }
 
+    fun setEventMonitoring(enabled: Boolean) {
+        monitorEvents = enabled
+    }
+
     fun refreshDevices() {
         val manager = midiManager ?: return
-        @Suppress("DEPRECATION")
-        val infos = manager.devices.toList()
+        val infos: List<MidiDeviceInfo> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            manager.getDevicesForTransport(MidiManager.TRANSPORT_MIDI_BYTE_STREAM).toList()
+        } else {
+            @Suppress("DEPRECATION")
+            manager.devices.toList()
+        }
         deviceInfos.clear()
         deviceInfos.addAll(infos.filter { it.outputPortCount > 0 })
         val names = deviceInfos.map {
             it.properties.getString(MidiDeviceInfo.PROPERTY_NAME) ?: "MIDI Device ${it.id}"
         }
-        _state.value = _state.value.copy(availableDevices = names)
+        _state.update { it.copy(availableDevices = names) }
     }
 
     fun connectDeviceByIndex(index: Int) {
@@ -127,13 +157,14 @@ class MidiControllerManager(
                 val port = device.openOutputPort(0)
                 currentOutputPort = port
                 port?.connect(midiReceiver)
-                _state.value = _state.value.copy(connectedDeviceName = name)
+                _state.update { it.copy(connectedDeviceName = name) }
             }
         }, handler)
     }
 
     fun startMidiLearn(target: MidiControlTarget?) {
-        _state.value = _state.value.copy(learningTarget = target)
+        learningTargetFast = target
+        _state.update { it.copy(learningTarget = target) }
     }
 
     private val midiReceiver = object : MidiReceiver() {
@@ -146,26 +177,31 @@ class MidiControllerManager(
 
             val isNoteOn = (type == 0x90 && data2 > 0)
             val isCC = (type == 0xB0)
-
             if (!isNoteOn && !isCC) return
 
-            val key = MidiMessageKey(isNote = isNoteOn, number = data1)
-            val label = if (isNoteOn) "Note $data1 (vel $data2)" else "CC $data1 (val $data2)"
-
-            val learning = _state.value.learningTarget
+            val learning = learningTargetFast
             if (learning != null) {
-                val updated = _state.value.mappings.toMutableMap()
-                updated[key] = learning
-                _state.value = _state.value.copy(
-                    mappings = updated,
-                    learningTarget = null,
-                    lastMidiEvent = "Mapped $label -> ${learning.displayName}"
-                )
+                learningTargetFast = null
+                val key = MidiMessageKey(isNote = isNoteOn, number = data1)
+                val label = if (isNoteOn) "Note $data1 (vel $data2)" else "CC $data1 (val $data2)"
+                var newMappings: Map<MidiMessageKey, MidiControlTarget>? = null
+                _state.update { current ->
+                    val updated = current.mappings.toMutableMap()
+                    updated[key] = learning
+                    newMappings = updated
+                    current.copy(mappings = updated, learningTarget = null)
+                }
+                newMappings?.let { fastLookup.set(buildLookupTable(it)) }
+                _lastMidiEvent.value = "Mapped $label -> ${learning.displayName}"
                 return
             }
 
-            _state.value = _state.value.copy(lastMidiEvent = label)
-            val target = _state.value.mappings[key]
+            if (monitorEvents) {
+                _lastMidiEvent.value = if (isNoteOn) "Note $data1 (vel $data2)" else "CC $data1 (val $data2)"
+            }
+
+            val slot = (if (isNoteOn) 128 else 0) + data1
+            val target = fastLookup.get()[slot]
             if (target != null) {
                 onControlTriggered(target, data2)
             }
@@ -178,7 +214,7 @@ class MidiControllerManager(
         currentOutputPort = null
         currentDevice?.close()
         currentDevice = null
-        _state.value = _state.value.copy(connectedDeviceName = null)
+        _state.update { it.copy(connectedDeviceName = null) }
     }
 
     fun release() {

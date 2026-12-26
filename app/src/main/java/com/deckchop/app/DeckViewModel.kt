@@ -10,10 +10,15 @@ import com.deckchop.app.audio.DeckState
 import com.deckchop.app.midi.MidiControlTarget
 import com.deckchop.app.midi.MidiControllerManager
 import com.deckchop.app.midi.MidiUiState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 
 class DeckViewModel(application: Application) : AndroidViewModel(application) {
     val deckA = DeckAudioEngine()
@@ -21,6 +26,8 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
 
     val deckAState: StateFlow<DeckState> = deckA.state
     val deckBState: StateFlow<DeckState> = deckB.state
+    val deckAPosition: StateFlow<Int> = deckA.positionSamples
+    val deckBPosition: StateFlow<Int> = deckB.positionSamples
 
     private val _crossfader = MutableStateFlow(0.5f) // 0f = Deck A, 1f = Deck B
     val crossfader: StateFlow<Float> = _crossfader.asStateFlow()
@@ -34,13 +41,19 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
-    private var deckAVolume = 1.0f
-    private var deckBVolume = 1.0f
+    private val activeOps = AtomicInteger(0)
+    private var loadJobA: Job? = null
+    private var loadJobB: Job? = null
 
     val midiManager = MidiControllerManager(application) { target, value ->
         handleMidiControl(target, value)
     }
     val midiState: StateFlow<MidiUiState> = midiManager.state
+    val lastMidiEvent: StateFlow<String> = midiManager.lastMidiEvent
+
+    init {
+        applyCrossfader(0.5f)
+    }
 
     fun setActiveMidiDeck(deckIndex: Int) {
         _activeMidiDeck.value = deckIndex.coerceIn(0, 1)
@@ -49,25 +62,23 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
     fun setCrossfader(value: Float) {
         val cf = value.coerceIn(0f, 1f)
         _crossfader.value = cf
-        applyMixerVolumes()
+        applyCrossfader(cf)
     }
 
     fun setDeckVolume(deckIndex: Int, vol: Float) {
         val v = vol.coerceIn(0f, 1f)
         if (deckIndex == 0) {
-            deckAVolume = v
+            deckA.setMasterVolume(v)
         } else {
-            deckBVolume = v
+            deckB.setMasterVolume(v)
         }
-        applyMixerVolumes()
     }
 
-    private fun applyMixerVolumes() {
-        val cf = _crossfader.value
+    private fun applyCrossfader(cf: Float) {
         val gainA = if (cf <= 0.5f) 1f else (1f - (cf - 0.5f) * 2f)
         val gainB = if (cf >= 0.5f) 1f else (cf * 2f)
-        deckA.setMasterVolume(deckAVolume * gainA)
-        deckB.setMasterVolume(deckBVolume * gainB)
+        deckA.setCrossfaderGain(gainA)
+        deckB.setCrossfaderGain(gainB)
     }
 
     private fun activeEngine(): DeckAudioEngine = if (_activeMidiDeck.value == 0) deckA else deckB
@@ -100,30 +111,64 @@ class DeckViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun loadAudioUri(deckIndex: Int, uri: Uri, title: String) {
-        viewModelScope.launch {
+    private fun beginOp() {
+        if (activeOps.incrementAndGet() > 0) {
             _isLoading.value = true
+        }
+    }
+
+    private fun endOp() {
+        if (activeOps.decrementAndGet() <= 0) {
+            activeOps.set(0)
+            _isLoading.value = false
+        }
+    }
+
+    fun loadAudioUri(deckIndex: Int, uri: Uri, title: String) {
+        val previousJob = if (deckIndex == 0) loadJobA else loadJobB
+        previousJob?.cancel()
+
+        val job = viewModelScope.launch {
+            beginOp()
             _statusMessage.value = null
             try {
                 val decoded = AudioDecoder.decode(getApplication(), uri, title)
-                if (deckIndex == 0) deckA.loadAudio(decoded) else deckB.loadAudio(decoded)
-                applyMixerVolumes()
+                withContext(Dispatchers.Default) {
+                    if (deckIndex == 0) deckA.loadAudio(decoded) else deckB.loadAudio(decoded)
+                }
+                applyCrossfader(_crossfader.value)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _statusMessage.value = "Error cargando audio: ${e.message}"
             } finally {
-                _isLoading.value = false
+                endOp()
             }
+        }
+        if (deckIndex == 0) loadJobA = job else loadJobB = job
+    }
+
+    fun autoChopTransients(deckIndex: Int, count: Int = 8) {
+        val engine = if (deckIndex == 0) deckA else deckB
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.autoChopTransients(count)
         }
     }
 
     fun exportPadWav(deckIndex: Int, padIndex: Int, outputUri: Uri) {
         val engine = if (deckIndex == 0) deckA else deckB
-        val ok = engine.exportChopToWav(getApplication(), padIndex, outputUri)
         val deckName = if (deckIndex == 0) "Deck A" else "Deck B"
-        _statusMessage.value = if (ok) {
-            "Guardado: $deckName - PAD ${padIndex + 1} (.wav)"
-        } else {
-            "No se pudo guardar el chop"
+        viewModelScope.launch {
+            beginOp()
+            val ok = withContext(Dispatchers.IO) {
+                engine.exportChopToWav(getApplication(), padIndex, outputUri)
+            }
+            _statusMessage.value = if (ok) {
+                "Guardado: $deckName - PAD ${padIndex + 1} (.wav)"
+            } else {
+                "No se pudo guardar el chop"
+            }
+            endOp()
         }
     }
 

@@ -6,9 +6,10 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.nio.ByteOrder
-import kotlin.math.abs
+import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 
 data class DecodedAudio(
@@ -22,8 +23,11 @@ data class DecodedAudio(
 
 object AudioDecoder {
 
+    private const val INV_32768 = 1f / 32768f
+
     /**
-     * Memory-efficient decoder: downmixes to mono on-the-fly into a growable ShortArray
+     * Memory-efficient decoder: pre-sizes from container duration when available,
+     * bulk-copies PCM buffers, and downmixes to mono on-the-fly into a single ShortArray
      * so low-RAM devices never hold duplicate stereo ByteArray + ShortArray buffers.
      */
     suspend fun decode(context: Context, uri: Uri, title: String): DecodedAudio = withContext(Dispatchers.IO) {
@@ -48,22 +52,32 @@ object AudioDecoder {
             extractor.selectTrack(audioTrackIndex)
 
             val mime = format.getString(MediaFormat.KEY_MIME)!!
-            val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+            var sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+            var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+
+            val initialCapacity = if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                val durationUs = format.getLong(MediaFormat.KEY_DURATION).coerceIn(0L, 600_000_000L)
+                val est = ((durationUs * sampleRate) / 1_000_000L).toInt() + sampleRate
+                est.coerceIn(sampleRate * 5, sampleRate * 600)
+            } else {
+                sampleRate * 30
+            }
 
             codec = MediaCodec.createDecoderByType(mime)
             codec.configure(format, null, null, 0)
             codec.start()
 
-            // Estimate capacity (~30s initial) and grow dynamically
-            var monoBuffer = ShortArray(sampleRate * 30)
+            var monoBuffer = ShortArray(initialCapacity)
             var monoCount = 0
+            var scratch = ShortArray(8192)
 
             val bufferInfo = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
 
             while (!outputDone) {
+                coroutineContext.ensureActive()
+
                 if (!inputDone) {
                     val inputIndex = codec.dequeueInputBuffer(10_000)
                     if (inputIndex >= 0) {
@@ -80,36 +94,72 @@ object AudioDecoder {
                 }
 
                 val outputIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000)
-                if (outputIndex >= 0) {
-                    val outputBuffer = codec.getOutputBuffer(outputIndex)!!
-                    if (bufferInfo.size > 0) {
-                        outputBuffer.position(bufferInfo.offset)
-                        outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
-                        val shortBuf = outputBuffer.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                        val totalShorts = shortBuf.remaining()
-                        val frames = totalShorts / channels
-
-                        if (monoCount + frames > monoBuffer.size) {
-                            val newCap = max(monoBuffer.size * 2, monoCount + frames)
-                            monoBuffer = monoBuffer.copyOf(newCap)
+                when {
+                    outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outFmt = codec.outputFormat
+                        if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
                         }
-
-                        if (channels == 1) {
-                            shortBuf.get(monoBuffer, monoCount, frames)
-                            monoCount += frames
-                        } else {
-                            for (f in 0 until frames) {
-                                var sum = 0
-                                for (ch in 0 until channels) {
-                                    sum += shortBuf.get()
-                                }
-                                monoBuffer[monoCount++] = (sum / channels).toShort()
-                            }
+                        if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
                         }
                     }
-                    codec.releaseOutputBuffer(outputIndex, false)
-                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                        outputDone = true
+
+                    outputIndex >= 0 -> {
+                        val outputBuffer = codec.getOutputBuffer(outputIndex)!!
+                        if (bufferInfo.size > 0) {
+                            outputBuffer.position(bufferInfo.offset)
+                            outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
+                            val shortBuf = outputBuffer.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                            val totalShorts = shortBuf.remaining()
+                            val frames = totalShorts / channels
+
+                            if (frames > 0) {
+                                if (monoCount + frames > monoBuffer.size) {
+                                    // Grow by 1.5x to keep peak RAM low on constrained devices
+                                    val grown = monoBuffer.size + (monoBuffer.size ushr 1)
+                                    val newCap = max(grown, monoCount + frames)
+                                    monoBuffer = monoBuffer.copyOf(newCap)
+                                }
+
+                                if (channels == 1) {
+                                    shortBuf.get(monoBuffer, monoCount, frames)
+                                    monoCount += frames
+                                } else {
+                                    if (scratch.size < totalShorts) {
+                                        scratch = ShortArray(totalShorts)
+                                    }
+                                    shortBuf.get(scratch, 0, totalShorts)
+
+                                    if (channels == 2) {
+                                        var src = 0
+                                        var dst = monoCount
+                                        val dstEnd = monoCount + frames
+                                        while (dst < dstEnd) {
+                                            monoBuffer[dst++] = ((scratch[src].toInt() + scratch[src + 1].toInt()) shr 1).toShort()
+                                            src += 2
+                                        }
+                                        monoCount = dstEnd
+                                    } else {
+                                        var src = 0
+                                        var dst = monoCount
+                                        val dstEnd = monoCount + frames
+                                        while (dst < dstEnd) {
+                                            var sum = 0
+                                            for (ch in 0 until channels) {
+                                                sum += scratch[src++]
+                                            }
+                                            monoBuffer[dst++] = (sum / channels).toShort()
+                                        }
+                                        monoCount = dstEnd
+                                    }
+                                }
+                            }
+                        }
+                        codec.releaseOutputBuffer(outputIndex, false)
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
                     }
                 }
             }
@@ -138,18 +188,21 @@ object AudioDecoder {
     }
 
     private fun computeWaveformPeaks(samples: ShortArray, targetBuckets: Int): FloatArray {
-        if (samples.isEmpty()) return FloatArray(targetBuckets)
+        val total = samples.size
+        if (total == 0) return FloatArray(0)
         val peaks = FloatArray(targetBuckets)
-        val bucketSize = max(1, samples.size / targetBuckets)
         for (i in 0 until targetBuckets) {
-            val start = i * bucketSize
-            val end = minOf(samples.size, start + bucketSize)
-            var maxVal = 0f
-            for (j in start until end) {
-                val v = abs(samples[j].toFloat()) / 32768f
-                if (v > maxVal) maxVal = v
+            val start = ((i.toLong() * total) / targetBuckets).toInt()
+            val end = max(start + 1, (((i + 1).toLong() * total) / targetBuckets).toInt()).coerceAtMost(total)
+            var maxAbs = 0
+            var j = start
+            while (j < end) {
+                val s = samples[j].toInt()
+                val a = if (s < 0) -s else s
+                if (a > maxAbs) maxAbs = a
+                j++
             }
-            peaks[i] = maxVal
+            peaks[i] = maxAbs * INV_32768
         }
         return peaks
     }

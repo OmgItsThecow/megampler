@@ -5,15 +5,23 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.net.Uri
+import android.os.Process
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
+import kotlin.concurrent.withLock
 import kotlin.math.abs
 
+@Immutable
 data class ChopSlice(
     val index: Int,
     val startSample: Int,
@@ -21,11 +29,20 @@ data class ChopSlice(
     val label: String = "PAD ${index + 1}"
 )
 
+@Immutable
+class WaveformData(val peaks: FloatArray) {
+    val isEmpty: Boolean get() = peaks.isEmpty()
+
+    companion object {
+        val EMPTY = WaveformData(FloatArray(0))
+    }
+}
+
+@Immutable
 data class DeckState(
     val isLoaded: Boolean = false,
     val title: String = "NO TRACK LOADED",
     val isPlaying: Boolean = false,
-    val positionSamples: Int = 0,
     val totalSamples: Int = 0,
     val sampleRate: Int = 44100,
     val durationMs: Long = 0L,
@@ -43,7 +60,7 @@ data class DeckState(
     val cueSample: Int = 0,
     val activePadIndex: Int? = null,
     val gateMode: Boolean = false, // false = One-shot / jump, true = Play only slice
-    val waveformPeaks: FloatArray = FloatArray(300),
+    val waveform: WaveformData = WaveformData.EMPTY,
     val chops: List<ChopSlice> = emptyList()
 )
 
@@ -51,63 +68,95 @@ class DeckAudioEngine {
     private val _state = MutableStateFlow(DeckState())
     val state: StateFlow<DeckState> = _state.asStateFlow()
 
-    private var samples: ShortArray = ShortArray(0)
-    private var sampleRate: Int = 44100
-    private var isolator: ThreeBandIsolator? = null
+    // High-frequency playhead stream separated from DeckState so playback
+    // updates only invalidate Canvas draw phases and never recompose the deck UI.
+    private val _positionSamples = MutableStateFlow(0)
+    val positionSamples: StateFlow<Int> = _positionSamples.asStateFlow()
+
+    @Volatile private var samples: ShortArray = ShortArray(0)
+    @Volatile private var sampleRate: Int = 44100
+    @Volatile private var isolator: ThreeBandIsolator? = null
 
     @Volatile private var isRunning = false
     @Volatile private var isPlaying = false
-    @Volatile private var playheadPos: Double = 0.0
+    @Volatile private var currentPlayheadPos: Double = 0.0
     @Volatile private var pitchRate: Float = 1.0f
     @Volatile private var masterVolume: Float = 1.0f
+    @Volatile private var crossfaderGain: Float = 1.0f
     @Volatile private var loopEnabled: Boolean = false
     @Volatile private var loopStart: Int = 0
     @Volatile private var loopEnd: Int = 0
-    @Volatile private var sliceStopSample: Int? = null
+    @Volatile private var sliceStopSample: Int = NO_SLICE_STOP
+
+    // Lock-free cross-thread seek/jog channels consumed once per audio buffer
+    private val pendingSeekBits = AtomicLong(NO_PENDING_SEEK)
+    private val pendingJogDelta = AtomicInteger(0)
+
+    private val playbackLock = ReentrantLock()
+    private val playbackCondition = playbackLock.newCondition()
+    private val lifecycleLock = Any()
 
     private var audioThread: Thread? = null
-    private var audioTrack: AudioTrack? = null
+    @Volatile private var audioTrack: AudioTrack? = null
 
-    fun loadAudio(decoded: DecodedAudio) {
+    fun loadAudio(decoded: DecodedAudio) = synchronized(lifecycleLock) {
         stopPlaybackThread()
         samples = decoded.samples
         sampleRate = decoded.sampleRate
         isolator = ThreeBandIsolator(sampleRate)
-        playheadPos = 0.0
+        currentPlayheadPos = 0.0
+        pendingSeekBits.set(NO_PENDING_SEEK)
+        pendingJogDelta.set(0)
         isPlaying = false
         loopEnabled = false
         loopStart = 0
         loopEnd = samples.size
-        sliceStopSample = null
+        sliceStopSample = NO_SLICE_STOP
 
-        val initialChops = buildEqualChops(8)
+        val initialChops = buildEqualChops(samples.size, 8)
+        _positionSamples.value = 0
         _state.value = DeckState(
             isLoaded = samples.isNotEmpty(),
             title = decoded.title,
             isPlaying = false,
-            positionSamples = 0,
             totalSamples = samples.size,
             sampleRate = sampleRate,
             durationMs = decoded.durationMs,
             pitchRate = pitchRate,
             masterVolume = masterVolume,
-            waveformPeaks = decoded.waveformPeaks,
+            waveform = WaveformData(decoded.waveformPeaks),
             chops = initialChops
         )
         startPlaybackThread()
     }
 
+    private fun wakeAudioThread() {
+        playbackLock.withLock {
+            playbackCondition.signalAll()
+        }
+    }
+
+    private fun getEffectivePlayhead(sampleCount: Int): Double {
+        if (sampleCount <= 0) return 0.0
+        val seekBits = pendingSeekBits.get()
+        val base = if (seekBits != NO_PENDING_SEEK) Double.fromBits(seekBits) else currentPlayheadPos
+        val jog = pendingJogDelta.get()
+        return (base + jog).coerceIn(0.0, (sampleCount - 1).toDouble())
+    }
+
     private fun startPlaybackThread() {
-        if (samples.isEmpty()) return
+        val loadedSamples = samples
+        val sr = sampleRate
+        if (loadedSamples.size < 2) return
         isRunning = true
 
         val minBuf = AudioTrack.getMinBufferSize(
-            sampleRate,
+            sr,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(2048)
+        ).coerceAtLeast(1024)
 
-        audioTrack = AudioTrack.Builder()
+        val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -117,300 +166,500 @@ class DeckAudioEngine {
             .setAudioFormat(
                 AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
+                    .setSampleRate(sr)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
             .setBufferSizeInBytes(minBuf)
             .setTransferMode(AudioTrack.MODE_STREAM)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
 
-        audioTrack?.play()
+        audioTrack = track
 
         audioThread = thread(start = true, name = "DeckAudioThread") {
-            val bufferSize = 512
+            runCatching {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            }
+
+            val bufferSize = AUDIO_BUFFER_SAMPLES
             val outBuffer = ShortArray(bufferSize)
-            var uiUpdateCounter = 0
+            val uiSamplesPerTick = (sr / 60).coerceAtLeast(bufferSize)
+            var samplesSinceUiUpdate = 0
+            var trackPlaying = false
+            var localPos = currentPlayheadPos
+            var fadeInRemaining = 0
 
             while (isRunning) {
-                if (!isPlaying || samples.isEmpty()) {
-                    outBuffer.fill(0)
-                    audioTrack?.write(outBuffer, 0, bufferSize)
-                    Thread.sleep(10)
+                if (!isPlaying) {
+                    if (trackPlaying) {
+                        runCatching {
+                            track.pause()
+                            track.flush()
+                        }
+                        trackPlaying = false
+                    }
+                    playbackLock.withLock {
+                        while (isRunning && !isPlaying) {
+                            try {
+                                playbackCondition.await()
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    }
                     continue
                 }
 
+                val localSamples = samples
+                val sampleCount = localSamples.size
+                if (sampleCount < 2) {
+                    isPlaying = false
+                    continue
+                }
+
+                if (!trackPlaying) {
+                    runCatching { track.play() }
+                    trackPlaying = true
+                    localPos = currentPlayheadPos
+                    fadeInRemaining = FADE_IN_SAMPLES
+                }
+
+                // Consume any pending seek / jog commands once per buffer
+                val seekBits = pendingSeekBits.getAndSet(NO_PENDING_SEEK)
+                if (seekBits != NO_PENDING_SEEK) {
+                    localPos = Double.fromBits(seekBits).coerceIn(0.0, (sampleCount - 1).toDouble())
+                    isolator?.reset()
+                    fadeInRemaining = FADE_IN_SAMPLES
+                }
+                val jog = pendingJogDelta.getAndSet(0)
+                if (jog != 0) {
+                    localPos = (localPos + jog).coerceIn(0.0, (sampleCount - 1).toDouble())
+                }
+
+                // Snapshot all volatile parameters once per buffer (zero barriers in inner loop)
                 val iso = isolator
+                val lGain = iso?.effectiveLowGain() ?: 1f
+                val mGain = iso?.effectiveMidGain() ?: 1f
+                val hGain = iso?.effectiveHighGain() ?: 1f
                 val step = pitchRate.toDouble()
+                val effectiveVol = masterVolume * crossfaderGain
+                val localLoopEnabled = loopEnabled
+                val localLoopStart = loopStart
+                val localLoopEnd = loopEnd
+                val hasValidLoop = localLoopEnabled && localLoopEnd > localLoopStart
+                val localStopAt = sliceStopSample
+                val maxSafeIdx = sampleCount - 2
+
+                var stoppedMidBuffer = false
+                var stopPosition = 0
+
                 for (i in 0 until bufferSize) {
-                    val idx = playheadPos.toInt()
-                    if (idx >= samples.size - 1) {
-                        if (loopEnabled && loopEnd > loopStart) {
-                            playheadPos = loopStart.toDouble()
+                    var idx = localPos.toInt()
+                    if (idx >= sampleCount - 1) {
+                        if (hasValidLoop) {
+                            localPos = localLoopStart.toDouble()
+                            idx = localLoopStart
+                            fadeInRemaining = FADE_IN_SAMPLES
                         } else {
                             isPlaying = false
-                            playheadPos = 0.0
+                            localPos = 0.0
                             outBuffer.fill(0, i, bufferSize)
-                            _state.value = _state.value.copy(isPlaying = false, positionSamples = 0, activePadIndex = null)
+                            stoppedMidBuffer = true
+                            stopPosition = 0
                             break
                         }
                     }
 
-                    val stopAt = sliceStopSample
-                    if (stopAt != null && idx >= stopAt) {
+                    if (localStopAt != NO_SLICE_STOP && idx >= localStopAt) {
                         isPlaying = false
-                        sliceStopSample = null
+                        sliceStopSample = NO_SLICE_STOP
                         outBuffer.fill(0, i, bufferSize)
-                        _state.value = _state.value.copy(isPlaying = false, positionSamples = idx, activePadIndex = null)
+                        stoppedMidBuffer = true
+                        stopPosition = idx
                         break
                     }
 
-                    if (loopEnabled && loopEnd > loopStart && idx >= loopEnd) {
-                        playheadPos = loopStart.toDouble()
+                    if (hasValidLoop && idx >= localLoopEnd) {
+                        val overshoot = (localPos - localLoopEnd).coerceIn(0.0, 1.0)
+                        localPos = localLoopStart.toDouble() + overshoot
+                        idx = localPos.toInt()
                     }
 
-                    val safeIdx = playheadPos.toInt().coerceIn(0, samples.size - 2)
-                    val frac = (playheadPos - safeIdx).toFloat()
-                    val s0 = samples[safeIdx].toFloat() / 32768f
-                    val s1 = samples[safeIdx + 1].toFloat() / 32768f
+                    val safeIdx = when {
+                        idx < 0 -> 0
+                        idx > maxSafeIdx -> maxSafeIdx
+                        else -> idx
+                    }
+                    val frac = (localPos - safeIdx).toFloat()
+                    val s0 = localSamples[safeIdx] * INV_32768
+                    val s1 = localSamples[safeIdx + 1] * INV_32768
                     val interpolated = s0 + (s1 - s0) * frac
 
-                    val processed = (iso?.processSample(interpolated) ?: interpolated) * masterVolume
-                    outBuffer[i] = (processed.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+                    var processed = if (iso != null) {
+                        iso.processSample(interpolated, lGain, mGain, hGain) * effectiveVol
+                    } else {
+                        interpolated * effectiveVol
+                    }
 
-                    playheadPos += step
+                    if (fadeInRemaining > 0) {
+                        val ramp = (FADE_IN_SAMPLES - fadeInRemaining + 1) * INV_FADE_IN_SAMPLES
+                        processed *= ramp
+                        fadeInRemaining--
+                    }
+
+                    val clamped = when {
+                        processed > 1f -> 1f
+                        processed < -1f -> -1f
+                        else -> processed
+                    }
+                    outBuffer[i] = (clamped * 32767f).toInt().toShort()
+
+                    localPos += step
                 }
 
-                audioTrack?.write(outBuffer, 0, bufferSize)
+                iso?.flushDenormals()
+                currentPlayheadPos = localPos
 
-                uiUpdateCounter++
-                if (uiUpdateCounter >= 3) {
-                    uiUpdateCounter = 0
-                    _state.value = _state.value.copy(
-                        positionSamples = playheadPos.toInt().coerceIn(0, samples.size)
-                    )
+                val written = track.write(outBuffer, 0, bufferSize)
+                if (written < 0 && !isRunning) break
+
+                if (stoppedMidBuffer) {
+                    _positionSamples.value = stopPosition
+                    _state.update { it.copy(isPlaying = false, activePadIndex = null) }
+                    samplesSinceUiUpdate = 0
+                } else {
+                    samplesSinceUiUpdate += bufferSize
+                    if (samplesSinceUiUpdate >= uiSamplesPerTick) {
+                        samplesSinceUiUpdate = 0
+                        _positionSamples.value = localPos.toInt().coerceIn(0, sampleCount)
+                    }
+                }
+            }
+
+            if (trackPlaying) {
+                runCatching {
+                    track.pause()
+                    track.flush()
                 }
             }
         }
     }
 
     fun togglePlayPause() {
-        if (samples.isEmpty()) return
-        sliceStopSample = null
-        isPlaying = !isPlaying
-        _state.value = _state.value.copy(isPlaying = isPlaying, activePadIndex = if (isPlaying) _state.value.activePadIndex else null)
+        if (samples.size < 2) return
+        sliceStopSample = NO_SLICE_STOP
+        val next = !isPlaying
+        isPlaying = next
+        _state.update { it.copy(isPlaying = next, activePadIndex = if (next) it.activePadIndex else null) }
+        if (next) wakeAudioThread()
     }
 
     fun play() {
-        if (samples.isEmpty()) return
-        sliceStopSample = null
+        if (samples.size < 2) return
+        sliceStopSample = NO_SLICE_STOP
         isPlaying = true
-        _state.value = _state.value.copy(isPlaying = true)
+        _state.update { it.copy(isPlaying = true) }
+        wakeAudioThread()
     }
 
     fun pause() {
         isPlaying = false
-        _state.value = _state.value.copy(isPlaying = false, activePadIndex = null)
+        _state.update { it.copy(isPlaying = false, activePadIndex = null) }
     }
 
     fun cue() {
-        if (samples.isEmpty()) return
-        val cuePos = _state.value.cueSample
+        val sampleCount = samples.size
+        if (sampleCount < 2) return
+        val cuePos = _state.value.cueSample.coerceIn(0, sampleCount - 1)
         if (isPlaying) {
             isPlaying = false
-            playheadPos = cuePos.toDouble()
-            _state.value = _state.value.copy(isPlaying = false, positionSamples = cuePos)
+            pendingJogDelta.set(0)
+            pendingSeekBits.set(cuePos.toDouble().toRawBits())
+            currentPlayheadPos = cuePos.toDouble()
+            _positionSamples.value = cuePos
+            _state.update { it.copy(isPlaying = false, activePadIndex = null) }
         } else {
-            val current = playheadPos.toInt().coerceIn(0, samples.size - 1)
-            _state.value = _state.value.copy(cueSample = current)
+            val current = getEffectivePlayhead(sampleCount).toInt().coerceIn(0, sampleCount - 1)
+            _state.update { it.copy(cueSample = current) }
         }
     }
 
     fun seekToFraction(fraction: Float) {
-        if (samples.isEmpty()) return
-        val target = (fraction.coerceIn(0f, 1f) * samples.size).toInt().coerceIn(0, samples.size - 1)
-        playheadPos = target.toDouble()
-        _state.value = _state.value.copy(positionSamples = target)
+        val sampleCount = samples.size
+        if (sampleCount < 2) return
+        val target = (fraction.coerceIn(0f, 1f) * sampleCount).toInt().coerceIn(0, sampleCount - 1)
+        pendingJogDelta.set(0)
+        pendingSeekBits.set(target.toDouble().toRawBits())
+        if (!isPlaying) {
+            currentPlayheadPos = target.toDouble()
+        }
+        _positionSamples.value = target
     }
 
     fun jogScratch(deltaSamples: Int) {
-        if (samples.isEmpty()) return
-        val target = (playheadPos + deltaSamples).toInt().coerceIn(0, samples.size - 1)
-        playheadPos = target.toDouble()
-        _state.value = _state.value.copy(positionSamples = target)
+        val sampleCount = samples.size
+        if (sampleCount < 2 || deltaSamples == 0) return
+        if (isPlaying) {
+            pendingJogDelta.addAndGet(deltaSamples)
+            val displayPos = getEffectivePlayhead(sampleCount).toInt().coerceIn(0, sampleCount - 1)
+            _positionSamples.value = displayPos
+        } else {
+            val target = (getEffectivePlayhead(sampleCount) + deltaSamples)
+                .toInt()
+                .coerceIn(0, sampleCount - 1)
+            pendingJogDelta.set(0)
+            pendingSeekBits.set(target.toDouble().toRawBits())
+            currentPlayheadPos = target.toDouble()
+            _positionSamples.value = target
+        }
     }
 
     fun setPitchRate(rate: Float) {
         val clamped = rate.coerceIn(0.84f, 1.16f)
         pitchRate = clamped
-        _state.value = _state.value.copy(pitchRate = clamped)
+        _state.update { it.copy(pitchRate = clamped) }
     }
 
     fun setMasterVolume(vol: Float) {
         val clamped = vol.coerceIn(0f, 1f)
         masterVolume = clamped
-        _state.value = _state.value.copy(masterVolume = clamped)
+        _state.update { it.copy(masterVolume = clamped) }
+    }
+
+    fun setCrossfaderGain(gain: Float) {
+        crossfaderGain = gain.coerceIn(0f, 1f)
     }
 
     fun setLowGain(gain: Float) {
         val g = gain.coerceIn(0f, 1.5f)
         isolator?.lowGain = g
-        _state.value = _state.value.copy(lowGain = g)
+        _state.update { it.copy(lowGain = g) }
     }
 
     fun setMidGain(gain: Float) {
         val g = gain.coerceIn(0f, 1.5f)
         isolator?.midGain = g
-        _state.value = _state.value.copy(midGain = g)
+        _state.update { it.copy(midGain = g) }
     }
 
     fun setHighGain(gain: Float) {
         val g = gain.coerceIn(0f, 1.5f)
         isolator?.highGain = g
-        _state.value = _state.value.copy(highGain = g)
+        _state.update { it.copy(highGain = g) }
     }
 
     fun toggleLowKill() {
-        val next = !_state.value.lowKill
-        isolator?.lowKill = next
-        _state.value = _state.value.copy(lowKill = next)
+        _state.update {
+            val next = !it.lowKill
+            isolator?.lowKill = next
+            it.copy(lowKill = next)
+        }
     }
 
     fun toggleMidKill() {
-        val next = !_state.value.midKill
-        isolator?.midKill = next
-        _state.value = _state.value.copy(midKill = next)
+        _state.update {
+            val next = !it.midKill
+            isolator?.midKill = next
+            it.copy(midKill = next)
+        }
     }
 
     fun toggleHighKill() {
-        val next = !_state.value.highKill
-        isolator?.highKill = next
-        _state.value = _state.value.copy(highKill = next)
+        _state.update {
+            val next = !it.highKill
+            isolator?.highKill = next
+            it.copy(highKill = next)
+        }
     }
 
     fun setLoopIn() {
-        if (samples.isEmpty()) return
-        loopStart = playheadPos.toInt().coerceIn(0, samples.size - 1)
-        if (loopEnd <= loopStart) {
-            loopEnd = (loopStart + sampleRate * 2).coerceAtMost(samples.size)
+        val sampleCount = samples.size
+        if (sampleCount < 2) return
+        val start = getEffectivePlayhead(sampleCount).toInt().coerceIn(0, sampleCount - 1)
+        loopStart = start
+        var end = loopEnd
+        if (end <= start) {
+            end = (start + sampleRate * 2).coerceAtMost(sampleCount)
+            loopEnd = end
         }
-        _state.value = _state.value.copy(loopStartSample = loopStart, loopEndSample = loopEnd)
+        _state.update { it.copy(loopStartSample = start, loopEndSample = end) }
     }
 
     fun setLoopOut() {
-        if (samples.isEmpty()) return
-        val out = playheadPos.toInt().coerceIn(0, samples.size)
+        val sampleCount = samples.size
+        if (sampleCount < 2) return
+        val out = getEffectivePlayhead(sampleCount).toInt().coerceIn(0, sampleCount)
         if (out > loopStart) {
             loopEnd = out
             loopEnabled = true
-            _state.value = _state.value.copy(loopEndSample = loopEnd, loopEnabled = true)
+            _state.update { it.copy(loopEndSample = out, loopEnabled = true) }
         }
     }
 
     fun toggleLoop() {
-        if (samples.isEmpty()) return
-        loopEnabled = !loopEnabled
-        _state.value = _state.value.copy(loopEnabled = loopEnabled)
+        if (samples.size < 2) return
+        val next = !loopEnabled
+        loopEnabled = next
+        _state.update { it.copy(loopEnabled = next) }
     }
 
     fun toggleGateMode() {
-        _state.value = _state.value.copy(gateMode = !_state.value.gateMode)
+        _state.update { it.copy(gateMode = !it.gateMode) }
     }
 
     fun autoChopEqual(count: Int = 8) {
-        if (samples.isEmpty()) return
-        _state.value = _state.value.copy(chops = buildEqualChops(count))
+        val sampleCount = samples.size
+        if (sampleCount < 2) return
+        _state.update { it.copy(chops = buildEqualChops(sampleCount, count)) }
     }
 
+    /**
+     * Allocation-free primitive transient detection using O(W * count) top-K selection.
+     * Safe to run on Dispatchers.Default.
+     */
     fun autoChopTransients(count: Int = 8) {
-        if (samples.isEmpty()) return
-        val windowSize = (sampleRate * 0.05f).toInt().coerceAtLeast(256)
-        val energies = mutableListOf<Pair<Int, Float>>()
-        var i = 0
-        while (i + windowSize < samples.size) {
-            var sum = 0f
-            for (j in i until i + windowSize) {
-                sum += abs(samples[j].toFloat())
+        val localSamples = samples
+        val sampleCount = localSamples.size
+        val sr = sampleRate
+        if (sampleCount < 2 || count <= 0) return
+
+        val windowSize = (sr * 0.05f).toInt().coerceAtLeast(256)
+        val numWindows = sampleCount / windowSize
+        val energies = LongArray(numWindows)
+
+        var w = 0
+        var offset = 0
+        while (w < numWindows) {
+            var sum = 0L
+            val end = offset + windowSize
+            var j = offset
+            while (j < end) {
+                val s = localSamples[j].toInt()
+                sum += if (s < 0) -s else s
+                j++
             }
-            energies.add(i to (sum / windowSize))
-            i += windowSize
+            energies[w] = sum
+            offset = end
+            w++
         }
 
-        // Pick top transient peaks spaced apart by at least 0.25s
-        val minSpacing = (sampleRate * 0.25f).toInt()
-        val selected = mutableListOf(0)
-        val sortedByEnergy = energies.sortedByDescending { it.second }
-        for ((pos, _) in sortedByEnergy) {
-            if (selected.size >= count) break
-            if (selected.none { abs(it - pos) < minSpacing }) {
-                selected.add(pos)
+        val minSpacing = (sr * 0.25f).toInt()
+        val selected = IntArray(count)
+        var selectedCount = 0
+        selected[selectedCount++] = 0
+
+        while (selectedCount < count) {
+            var bestWindow = -1
+            var bestEnergy = -1L
+            for (wi in 0 until numWindows) {
+                val e = energies[wi]
+                if (e <= bestEnergy) continue
+                val pos = wi * windowSize
+                var tooClose = false
+                for (si in 0 until selectedCount) {
+                    if (abs(selected[si] - pos) < minSpacing) {
+                        tooClose = true
+                        break
+                    }
+                }
+                if (!tooClose) {
+                    bestEnergy = e
+                    bestWindow = wi
+                }
             }
+            if (bestWindow < 0) break
+            selected[selectedCount++] = bestWindow * windowSize
+            energies[bestWindow] = -1L
+        }
+
+        while (selectedCount < count) {
+            selected[selectedCount] = ((sampleCount.toLong() * selectedCount) / count).toInt()
+            selectedCount++
         }
         selected.sort()
-        while (selected.size < count) {
-            selected.add((samples.size * selected.size) / count)
-        }
 
-        val chops = selected.mapIndexed { idx, start ->
-            val end = if (idx < selected.size - 1) selected[idx + 1] else samples.size
+        val chops = List(count) { idx ->
+            val start = selected[idx]
+            val end = if (idx < count - 1) selected[idx + 1] else sampleCount
             ChopSlice(index = idx, startSample = start, endSample = end)
         }
-        _state.value = _state.value.copy(chops = chops)
+        _state.update { it.copy(chops = chops) }
     }
 
     fun setChopAtPlayhead(padIndex: Int) {
-        if (samples.isEmpty()) return
-        val currentChops = _state.value.chops.toMutableList()
-        if (padIndex !in currentChops.indices) return
-        val pos = playheadPos.toInt().coerceIn(0, samples.size - 1)
-        val old = currentChops[padIndex]
-        val end = if (old.endSample > pos) old.endSample else samples.size
-        currentChops[padIndex] = old.copy(startSample = pos, endSample = end)
-        _state.value = _state.value.copy(chops = currentChops)
+        val sampleCount = samples.size
+        if (sampleCount < 2) return
+        val pos = getEffectivePlayhead(sampleCount).toInt().coerceIn(0, sampleCount - 1)
+        _state.update { current ->
+            if (padIndex !in current.chops.indices) return@update current
+            val updated = current.chops.toMutableList()
+            val old = updated[padIndex]
+            val end = if (old.endSample > pos) old.endSample else sampleCount
+            updated[padIndex] = old.copy(startSample = pos, endSample = end)
+            current.copy(chops = updated)
+        }
     }
 
     fun triggerPad(padIndex: Int) {
-        if (samples.isEmpty()) return
-        val chops = _state.value.chops
-        if (padIndex !in chops.indices) return
-        val chop = chops[padIndex]
-        playheadPos = chop.startSample.toDouble()
-        sliceStopSample = if (_state.value.gateMode) chop.endSample else null
+        val sampleCount = samples.size
+        if (sampleCount < 2) return
+        val snapshot = _state.value
+        if (padIndex !in snapshot.chops.indices) return
+        val chop = snapshot.chops[padIndex]
+        val start = chop.startSample.coerceIn(0, sampleCount - 1)
+
+        pendingJogDelta.set(0)
+        pendingSeekBits.set(start.toDouble().toRawBits())
+        sliceStopSample = if (snapshot.gateMode) chop.endSample else NO_SLICE_STOP
         isPlaying = true
-        _state.value = _state.value.copy(
-            isPlaying = true,
-            positionSamples = chop.startSample,
-            activePadIndex = padIndex
-        )
+        _positionSamples.value = start
+        _state.update { it.copy(isPlaying = true, activePadIndex = padIndex) }
+        wakeAudioThread()
     }
 
-    private fun buildEqualChops(count: Int): List<ChopSlice> {
-        if (samples.isEmpty()) return emptyList()
-        val sliceLen = samples.size / count
+    private fun buildEqualChops(sampleCount: Int, count: Int): List<ChopSlice> {
+        if (sampleCount <= 0 || count <= 0) return emptyList()
         return List(count) { idx ->
-            val start = idx * sliceLen
-            val end = if (idx == count - 1) samples.size else (idx + 1) * sliceLen
+            val start = ((idx.toLong() * sampleCount) / count).toInt()
+            val end = if (idx == count - 1) sampleCount else (((idx + 1).toLong() * sampleCount) / count).toInt()
             ChopSlice(index = idx, startSample = start, endSample = end)
         }
     }
 
+    /**
+     * Streams a chop slice to a 16-bit PCM WAV file using a fixed 16KB buffer
+     * so large slices never spike heap usage. Must be called off the main thread.
+     */
     fun exportChopToWav(context: Context, padIndex: Int, outputUri: Uri): Boolean {
+        val localSamples = samples
+        val sr = sampleRate
         val chops = _state.value.chops
-        if (samples.isEmpty() || padIndex !in chops.indices) return false
+        if (localSamples.isEmpty() || padIndex !in chops.indices) return false
         val chop = chops[padIndex]
-        val start = chop.startSample.coerceIn(0, samples.size)
-        val end = chop.endSample.coerceIn(start, samples.size)
+        val start = chop.startSample.coerceIn(0, localSamples.size)
+        val end = chop.endSample.coerceIn(start, localSamples.size)
         val sliceCount = end - start
         if (sliceCount <= 0) return false
 
         return try {
-            context.contentResolver.openOutputStream(outputUri)?.use { os ->
-                writeWavHeader(os, sliceCount * 2, sampleRate, 1, 16)
-                val byteBuf = ByteBuffer.allocate(sliceCount * 2).order(ByteOrder.LITTLE_ENDIAN)
-                for (i in start until end) {
-                    byteBuf.putShort(samples[i])
+            val stream = context.contentResolver.openOutputStream(outputUri) ?: return false
+            stream.use { os ->
+                writeWavHeader(os, sliceCount * 2, sr, 1, 16)
+                val chunkSamples = 8192 // 16KB fixed buffer
+                val chunkBytes = ByteArray(chunkSamples * 2)
+                var pos = start
+                while (pos < end) {
+                    val count = minOf(chunkSamples, end - pos)
+                    var bi = 0
+                    for (k in 0 until count) {
+                        val s = localSamples[pos + k].toInt()
+                        chunkBytes[bi++] = (s and 0xFF).toByte()
+                        chunkBytes[bi++] = ((s ushr 8) and 0xFF).toByte()
+                    }
+                    os.write(chunkBytes, 0, count * 2)
+                    pos += count
                 }
-                os.write(byteBuf.array())
             }
             true
         } catch (_: Exception) {
@@ -428,10 +677,10 @@ class DeckAudioEngine {
         val totalDataLen = totalAudioLen + 36
         val byteRate = sampleRate * channels * bitsPerSample / 8
         val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-        header.put("RIFF".toByteArray())
+        header.put("RIFF".toByteArray(Charsets.US_ASCII))
         header.putInt(totalDataLen)
-        header.put("WAVE".toByteArray())
-        header.put("fmt ".toByteArray())
+        header.put("WAVE".toByteArray(Charsets.US_ASCII))
+        header.put("fmt ".toByteArray(Charsets.US_ASCII))
         header.putInt(16) // Subchunk1Size
         header.putShort(1.toShort()) // PCM
         header.putShort(channels.toShort())
@@ -439,7 +688,7 @@ class DeckAudioEngine {
         header.putInt(byteRate)
         header.putShort((channels * bitsPerSample / 8).toShort())
         header.putShort(bitsPerSample.toShort())
-        header.put("data".toByteArray())
+        header.put("data".toByteArray(Charsets.US_ASCII))
         header.putInt(totalAudioLen)
         out.write(header.array())
     }
@@ -447,14 +696,29 @@ class DeckAudioEngine {
     private fun stopPlaybackThread() {
         isRunning = false
         isPlaying = false
+        wakeAudioThread()
+        val track = audioTrack
+        runCatching {
+            track?.pause()
+            track?.flush()
+        }
         audioThread?.join(300)
         audioThread = null
-        audioTrack?.stop()
-        audioTrack?.release()
+        runCatching { track?.stop() }
+        runCatching { track?.release() }
         audioTrack = null
     }
 
-    fun release() {
+    fun release() = synchronized(lifecycleLock) {
         stopPlaybackThread()
+    }
+
+    private companion object {
+        const val AUDIO_BUFFER_SAMPLES = 256
+        const val FADE_IN_SAMPLES = 64
+        const val INV_FADE_IN_SAMPLES = 1f / FADE_IN_SAMPLES
+        const val INV_32768 = 1f / 32768f
+        const val NO_SLICE_STOP = -1
+        val NO_PENDING_SEEK: Long = Double.NaN.toRawBits()
     }
 }

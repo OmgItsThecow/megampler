@@ -1,29 +1,32 @@
 package com.deckchop.app.ui
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.deckchop.app.audio.ChopSlice
+import com.deckchop.app.audio.WaveformData
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
@@ -36,6 +39,11 @@ val CdjOrange = Color(0xFFFF6D00)
 val CdjGreen = Color(0xFF00E676)
 val CdjPink = Color(0xFFFF2A85)
 
+private val UnplayedWaveColor = Color(0xFF3A435E)
+private val PlatterFillColor = Color(0xFF161A28)
+private val GrooveColor = Color(0xFF23293D).copy(alpha = 0.7f)
+private val CenterCapColor = Color(0xFF0B0D14)
+
 val PadColors = listOf(
     Color(0xFF00E5FF),
     Color(0xFF00E676),
@@ -47,10 +55,19 @@ val PadColors = listOf(
     Color(0xFF1DE9B6)
 )
 
+private val GrooveRadii = floatArrayOf(0.84f, 0.72f, 0.60f, 0.48f)
+private const val RIM_TICK_COUNT = 24
+private val RimTickCos = FloatArray(RIM_TICK_COUNT) { i ->
+    cos(Math.toRadians(i * (360.0 / RIM_TICK_COUNT))).toFloat()
+}
+private val RimTickSin = FloatArray(RIM_TICK_COUNT) { i ->
+    sin(Math.toRadians(i * (360.0 / RIM_TICK_COUNT))).toFloat()
+}
+
 @Composable
 fun WaveformDisplay(
-    peaks: FloatArray,
-    positionSamples: Int,
+    waveform: WaveformData,
+    positionSamplesFlow: StateFlow<Int>,
     totalSamples: Int,
     chops: List<ChopSlice>,
     loopEnabled: Boolean,
@@ -60,7 +77,9 @@ fun WaveformDisplay(
     onSeekFraction: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val progress = if (totalSamples > 0) positionSamples.toFloat() / totalSamples else 0f
+    // Collected as State<Int> and read ONLY inside onDrawBehind -> zero recompositions during playback.
+    val positionState = positionSamplesFlow.collectAsState()
+    val currentOnSeek by rememberUpdatedState(onSeekFraction)
 
     Box(
         contentAlignment = Alignment.Center,
@@ -71,97 +90,122 @@ fun WaveformDisplay(
             .background(Color(0xFF07090E))
             .border(1.dp, CdjBorder, RoundedCornerShape(8.dp))
     ) {
-        Canvas(
+        Spacer(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(totalSamples) {
+                .pointerInput(Unit) {
                     detectTapGestures { offset ->
                         val frac = (offset.x / size.width).coerceIn(0f, 1f)
-                        onSeekFraction(frac)
+                        currentOnSeek(frac)
                     }
                 }
-                .pointerInput(totalSamples) {
+                .pointerInput(Unit) {
                     detectDragGestures { change, _ ->
                         change.consume()
                         val frac = (change.position.x / size.width).coerceIn(0f, 1f)
-                        onSeekFraction(frac)
+                        currentOnSeek(frac)
                     }
                 }
-        ) {
-            val w = size.width
-            val h = size.height
-            val midY = h / 2f
+                .drawWithCache {
+                    val w = size.width
+                    val h = size.height
+                    val midY = h * 0.5f
+                    val peaks = waveform.peaks
 
-            // Subtle center reference line
-            drawLine(
-                color = CdjBorder.copy(alpha = 0.6f),
-                start = Offset(0f, midY),
-                end = Offset(w, midY),
-                strokeWidth = 1f
-            )
+                    // Build a single Path for all waveform bars once per track/resize
+                    val wavePath = Path()
+                    val barStrokeWidth = if (peaks.isNotEmpty()) {
+                        ((w / peaks.size) * 0.75f).coerceAtLeast(1.5f)
+                    } else {
+                        2f
+                    }
+                    val waveStroke = Stroke(width = barStrokeWidth, cap = StrokeCap.Round)
 
-            // Loop region highlight
-            if (loopEnabled && totalSamples > 0 && loopEnd > loopStart) {
-                val lx1 = (loopStart.toFloat() / totalSamples) * w
-                val lx2 = (loopEnd.toFloat() / totalSamples) * w
-                drawRect(
-                    color = CdjGreen.copy(alpha = 0.16f),
-                    topLeft = Offset(lx1, 0f),
-                    size = Size(lx2 - lx1, h)
-                )
-                drawLine(color = CdjGreen, start = Offset(lx1, 0f), end = Offset(lx1, h), strokeWidth = 2f)
-                drawLine(color = CdjGreen, start = Offset(lx2, 0f), end = Offset(lx2, h), strokeWidth = 2f)
-            }
+                    if (peaks.isNotEmpty()) {
+                        val barWidth = w / peaks.size
+                        val halfBar = barWidth * 0.5f
+                        val ampScale = h * 0.44f
+                        for (i in peaks.indices) {
+                            val x = i * barWidth + halfBar
+                            val amp = (peaks[i] * ampScale).coerceAtLeast(2f)
+                            wavePath.moveTo(x, midY - amp)
+                            wavePath.lineTo(x, midY + amp)
+                        }
+                    }
 
-            // Waveform bars
-            if (peaks.isNotEmpty()) {
-                val barWidth = w / peaks.size
-                for (i in peaks.indices) {
-                    val x = i * barWidth + barWidth / 2f
-                    val amp = (peaks[i] * (h * 0.44f)).coerceAtLeast(2f)
-                    val barFrac = i.toFloat() / peaks.size
-                    val color = if (barFrac <= progress) accentColor else Color(0xFF3A435E)
-                    drawLine(
-                        color = color,
-                        start = Offset(x, midY - amp),
-                        end = Offset(x, midY + amp),
-                        strokeWidth = (barWidth * 0.75f).coerceAtLeast(1.5f),
-                        cap = StrokeCap.Round
-                    )
+                    val centerLineColor = CdjBorder.copy(alpha = 0.6f)
+                    val loopFillColor = CdjGreen.copy(alpha = 0.16f)
+                    val playheadGlowColor = accentColor.copy(alpha = 0.35f)
+                    val invTotal = if (totalSamples > 0) 1f / totalSamples.toFloat() else 0f
+
+                    onDrawBehind {
+                        val pos = positionState.value
+                        val progress = if (totalSamples > 0) (pos * invTotal).coerceIn(0f, 1f) else 0f
+                        val px = progress * w
+
+                        // Subtle center reference line
+                        drawLine(
+                            color = centerLineColor,
+                            start = Offset(0f, midY),
+                            end = Offset(w, midY),
+                            strokeWidth = 1f
+                        )
+
+                        // Loop region highlight
+                        if (loopEnabled && totalSamples > 0 && loopEnd > loopStart) {
+                            val lx1 = (loopStart * invTotal) * w
+                            val lx2 = (loopEnd * invTotal) * w
+                            drawRect(
+                                color = loopFillColor,
+                                topLeft = Offset(lx1, 0f),
+                                size = Size(lx2 - lx1, h)
+                            )
+                            drawLine(color = CdjGreen, start = Offset(lx1, 0f), end = Offset(lx1, h), strokeWidth = 2f)
+                            drawLine(color = CdjGreen, start = Offset(lx2, 0f), end = Offset(lx2, h), strokeWidth = 2f)
+                        }
+
+                        // Cached waveform rendered in 2 path calls instead of 240 drawLine calls/frame
+                        if (peaks.isNotEmpty()) {
+                            drawPath(path = wavePath, color = UnplayedWaveColor, style = waveStroke)
+                            if (px > 0f) {
+                                clipRect(left = 0f, top = 0f, right = px, bottom = h) {
+                                    drawPath(path = wavePath, color = accentColor, style = waveStroke)
+                                }
+                            }
+                        }
+
+                        // Chop markers
+                        if (totalSamples > 0) {
+                            for (idx in chops.indices) {
+                                val cx = (chops[idx].startSample * invTotal) * w
+                                val padColor = PadColors[idx % PadColors.size]
+                                drawLine(
+                                    color = padColor.copy(alpha = 0.85f),
+                                    start = Offset(cx, 0f),
+                                    end = Offset(cx, h),
+                                    strokeWidth = 2f
+                                )
+                            }
+                        }
+
+                        // Playhead with subtle glow
+                        drawLine(
+                            color = playheadGlowColor,
+                            start = Offset(px, 0f),
+                            end = Offset(px, h),
+                            strokeWidth = 7f
+                        )
+                        drawLine(
+                            color = Color.White,
+                            start = Offset(px, 0f),
+                            end = Offset(px, h),
+                            strokeWidth = 2.5f
+                        )
+                    }
                 }
-            }
+        )
 
-            // Chop markers
-            if (totalSamples > 0) {
-                chops.forEachIndexed { idx, chop ->
-                    val cx = (chop.startSample.toFloat() / totalSamples) * w
-                    val padColor = PadColors[idx % PadColors.size]
-                    drawLine(
-                        color = padColor.copy(alpha = 0.85f),
-                        start = Offset(cx, 0f),
-                        end = Offset(cx, h),
-                        strokeWidth = 2f
-                    )
-                }
-            }
-
-            // Playhead with subtle glow
-            val px = progress * w
-            drawLine(
-                color = accentColor.copy(alpha = 0.35f),
-                start = Offset(px, 0f),
-                end = Offset(px, h),
-                strokeWidth = 7f
-            )
-            drawLine(
-                color = Color.White,
-                start = Offset(px, 0f),
-                end = Offset(px, h),
-                strokeWidth = 2.5f
-            )
-        }
-
-        if (peaks.isEmpty()) {
+        if (waveform.isEmpty) {
             Text(
                 text = "CARGA UN AUDIO",
                 color = Color(0xFF4A5370),
@@ -176,118 +220,120 @@ fun WaveformDisplay(
 @Composable
 fun JogWheel(
     isPlaying: Boolean,
-    positionSamples: Int,
+    positionSamplesFlow: StateFlow<Int>,
     sampleRate: Int,
     accentColor: Color = CdjCyan,
     onJogScratch: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var lastAngle by remember { mutableFloatStateOf(0f) }
-    val rotationDeg = if (sampleRate > 0) {
-        ((positionSamples.toDouble() / sampleRate) * 180.0 % 360.0).toFloat()
-    } else 0f
+    // Read ONLY inside onDrawBehind so spinning the platter causes zero recompositions.
+    val positionState = positionSamplesFlow.collectAsState()
+    val currentSampleRate by rememberUpdatedState(sampleRate)
+    val currentOnJogScratch by rememberUpdatedState(onJogScratch)
 
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .size(190.dp)
             .pointerInput(Unit) {
+                var lastAngle = 0f
                 detectDragGestures(
                     onDragStart = { offset ->
-                        val cx = size.width / 2f
-                        val cy = size.height / 2f
+                        val cx = size.width * 0.5f
+                        val cy = size.height * 0.5f
                         lastAngle = atan2(offset.y - cy, offset.x - cx)
                     },
                     onDrag = { change, _ ->
                         change.consume()
-                        val cx = size.width / 2f
-                        val cy = size.height / 2f
+                        val cx = size.width * 0.5f
+                        val cy = size.height * 0.5f
                         val newAngle = atan2(change.position.y - cy, change.position.x - cx)
                         var delta = newAngle - lastAngle
-                        if (delta > Math.PI) delta -= (2 * Math.PI).toFloat()
-                        if (delta < -Math.PI) delta += (2 * Math.PI).toFloat()
+                        if (delta > Math.PI) delta -= (2.0 * Math.PI).toFloat()
+                        if (delta < -Math.PI) delta += (2.0 * Math.PI).toFloat()
                         lastAngle = newAngle
-                        val deltaSamples = (delta * (sampleRate * 0.25f)).toInt()
-                        onJogScratch(deltaSamples)
+                        val deltaSamples = (delta * (currentSampleRate * 0.25f)).toInt()
+                        currentOnJogScratch(deltaSamples)
                     }
                 )
             }
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val radius = size.minDimension / 2f
-            val center = Offset(size.width / 2f, size.height / 2f)
+            .drawWithCache {
+                val radius = size.minDimension * 0.5f
+                val center = Offset(size.width * 0.5f, size.height * 0.5f)
+                val grooveStroke = Stroke(width = 1.dp.toPx())
+                val outerStroke = Stroke(width = 3.dp.toPx())
+                val tickStroke = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round)
+                val innerStroke = Stroke(width = 2.dp.toPx())
+                val outerRimRadius = radius - 3.dp.toPx()
+                val innerRadius = radius * 0.36f
+                val markerLength = radius * 0.78f
+                val markerStrokeWidth = 4.dp.toPx()
+                val tipRadius = 3.5.dp.toPx()
 
-            // Outer platter ring
-            drawCircle(
-                color = Color(0xFF161A28),
-                radius = radius,
-                center = center
-            )
-
-            // Subtle concentric vinyl grooves
-            for (r in listOf(0.84f, 0.72f, 0.60f, 0.48f)) {
-                drawCircle(
-                    color = Color(0xFF23293D).copy(alpha = 0.7f),
-                    radius = radius * r,
-                    center = center,
-                    style = Stroke(width = 1.dp.toPx())
-                )
-            }
-
-            // Outer LED rim ring
-            drawCircle(
-                color = if (isPlaying) accentColor else CdjBorder,
-                radius = radius - 3.dp.toPx(),
-                center = center,
-                style = Stroke(width = 3.dp.toPx())
-            )
-
-            // Subtle rim tick marks
-            val tickCount = 24
-            for (i in 0 until tickCount) {
-                val a = Math.toRadians((i * (360.0 / tickCount)))
+                // Cache all 24 rim ticks into a single Path (zero trig/loop per frame)
+                val ticksPath = Path()
                 val r1 = radius * 0.90f
                 val r2 = radius * 0.94f
-                drawLine(
-                    color = if (isPlaying) accentColor.copy(alpha = 0.45f) else CdjBorder,
-                    start = Offset(center.x + r1 * cos(a).toFloat(), center.y + r1 * sin(a).toFloat()),
-                    end = Offset(center.x + r2 * cos(a).toFloat(), center.y + r2 * sin(a).toFloat()),
-                    strokeWidth = 1.5.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
+                for (i in 0 until RIM_TICK_COUNT) {
+                    val c = RimTickCos[i]
+                    val s = RimTickSin[i]
+                    ticksPath.moveTo(center.x + r1 * c, center.y + r1 * s)
+                    ticksPath.lineTo(center.x + r2 * c, center.y + r2 * s)
+                }
+
+                val rimColor = if (isPlaying) accentColor else CdjBorder
+                val tickColor = if (isPlaying) accentColor.copy(alpha = 0.45f) else CdjBorder
+                val innerRingColor = if (isPlaying) accentColor.copy(alpha = 0.6f) else CdjBorder
+                val radPerSample = if (sampleRate > 0) Math.PI / sampleRate.toDouble() else 0.0
+
+                onDrawBehind {
+                    // Outer platter base
+                    drawCircle(color = PlatterFillColor, radius = radius, center = center)
+
+                    // Subtle concentric vinyl grooves
+                    for (idx in GrooveRadii.indices) {
+                        drawCircle(
+                            color = GrooveColor,
+                            radius = radius * GrooveRadii[idx],
+                            center = center,
+                            style = grooveStroke
+                        )
+                    }
+
+                    // Outer LED rim ring & ticks
+                    drawCircle(
+                        color = rimColor,
+                        radius = outerRimRadius,
+                        center = center,
+                        style = outerStroke
+                    )
+                    drawPath(path = ticksPath, color = tickColor, style = tickStroke)
+
+                    // Rotating vinyl marker (180 deg/sec = PI rad/sec)
+                    val rad = positionState.value * radPerSample
+                    val markerX = center.x + markerLength * cos(rad).toFloat()
+                    val markerY = center.y + markerLength * sin(rad).toFloat()
+                    val tip = Offset(markerX, markerY)
+                    drawLine(
+                        color = accentColor,
+                        start = center,
+                        end = tip,
+                        strokeWidth = markerStrokeWidth,
+                        cap = StrokeCap.Round
+                    )
+                    drawCircle(color = Color.White, radius = tipRadius, center = tip)
+
+                    // Inner center cap
+                    drawCircle(color = CenterCapColor, radius = innerRadius, center = center)
+                    drawCircle(
+                        color = innerRingColor,
+                        radius = innerRadius,
+                        center = center,
+                        style = innerStroke
+                    )
+                }
             }
-
-            // Rotating vinyl marker
-            val rad = Math.toRadians(rotationDeg.toDouble())
-            val markerX = center.x + (radius * 0.78f) * cos(rad).toFloat()
-            val markerY = center.y + (radius * 0.78f) * sin(rad).toFloat()
-            drawLine(
-                color = accentColor,
-                start = center,
-                end = Offset(markerX, markerY),
-                strokeWidth = 4.dp.toPx(),
-                cap = StrokeCap.Round
-            )
-            drawCircle(
-                color = Color.White,
-                radius = 3.5.dp.toPx(),
-                center = Offset(markerX, markerY)
-            )
-
-            // Inner center cap
-            drawCircle(
-                color = Color(0xFF0B0D14),
-                radius = radius * 0.36f,
-                center = center
-            )
-            drawCircle(
-                color = if (isPlaying) accentColor.copy(alpha = 0.6f) else CdjBorder,
-                radius = radius * 0.36f,
-                center = center,
-                style = Stroke(width = 2.dp.toPx())
-            )
-        }
-
+    ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 text = if (isPlaying) "PLAY" else "CUE",
