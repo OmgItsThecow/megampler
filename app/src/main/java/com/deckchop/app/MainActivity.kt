@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -109,13 +110,24 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
                     fontWeight = FontWeight.ExtraBold,
                     fontFamily = FontFamily.Monospace
                 )
-                Text(
-                    text = midi.connectedDeviceName?.let { "MIDI: $it (Deck ${if (activeMidiDeck == 0) "A" else "B"})" }
-                        ?: "Modo Táctil + MIDI",
-                    color = if (midi.connectedDeviceName != null) CdjGreen else Color.Gray,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(if (midi.connectedDeviceName != null) CdjGreen else Color(0xFF4A5370))
+                    )
+                    Text(
+                        text = midi.connectedDeviceName?.let { "MIDI: $it (Deck ${if (activeMidiDeck == 0) "A" else "B"})" }
+                            ?: "Modo Táctil + MIDI",
+                        color = if (midi.connectedDeviceName != null) CdjGreen else Color(0xFF8B93B0),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
             }
 
             OutlinedButton(
@@ -156,19 +168,23 @@ fun DeckChopApp(vm: DeckViewModel = viewModel()) {
                 .fillMaxWidth()
                 .background(CdjPanel, RoundedCornerShape(8.dp))
                 .border(1.dp, CdjBorder, RoundedCornerShape(8.dp))
-                .padding(horizontal = 10.dp, vertical = 4.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("A", color = CdjCyan, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            Text("A", color = CdjCyan, fontWeight = FontWeight.ExtraBold, fontFamily = FontFamily.Monospace)
             Slider(
                 value = crossfader,
                 onValueChange = { vm.setCrossfader(it) },
                 valueRange = 0f..1f,
-                colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = CdjCyan),
+                colors = SliderDefaults.colors(
+                    thumbColor = Color.White,
+                    activeTrackColor = CdjCyan,
+                    inactiveTrackColor = CdjOrange.copy(alpha = 0.65f)
+                ),
                 modifier = Modifier.weight(1f).height(26.dp)
             )
-            Text("B", color = CdjOrange, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            Text("B", color = CdjOrange, fontWeight = FontWeight.ExtraBold, fontFamily = FontFamily.Monospace)
         }
 
         if (isLandscape) {
@@ -369,6 +385,7 @@ fun DeckPanel(
                 loopEnabled = deck.loopEnabled,
                 loopStart = deck.loopStartSample,
                 loopEnd = deck.loopEndSample,
+                accentColor = accentColor,
                 onSeekFraction = { engine.seekToFraction(it) }
             )
 
@@ -408,6 +425,7 @@ fun DeckPanel(
                     isPlaying = deck.isPlaying,
                     positionSamples = deck.positionSamples,
                     sampleRate = deck.sampleRate,
+                    accentColor = accentColor,
                     onJogScratch = { engine.jogScratch(it) }
                 )
 
@@ -500,6 +518,7 @@ fun DeckPanel(
                     label = "LOW / BASS",
                     gain = deck.lowGain,
                     isKilled = deck.lowKill,
+                    accentColor = accentColor,
                     onGainChange = { engine.setLowGain(it) },
                     onToggleKill = { engine.toggleLowKill() },
                     modifier = Modifier.weight(1f)
@@ -508,6 +527,7 @@ fun DeckPanel(
                     label = "MID / VOCAL",
                     gain = deck.midGain,
                     isKilled = deck.midKill,
+                    accentColor = accentColor,
                     onGainChange = { engine.setMidGain(it) },
                     onToggleKill = { engine.toggleMidKill() },
                     modifier = Modifier.weight(1f)
@@ -516,6 +536,7 @@ fun DeckPanel(
                     label = "HIGH / HATS",
                     gain = deck.highGain,
                     isKilled = deck.highKill,
+                    accentColor = accentColor,
                     onGainChange = { engine.setHighGain(it) },
                     onToggleKill = { engine.toggleHighKill() },
                     modifier = Modifier.weight(1f)
@@ -544,7 +565,11 @@ fun DeckPanel(
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     SmallDeckButton("AUTO =") { engine.autoChopEqual(8) }
                     SmallDeckButton("TRANSIENTS") { engine.autoChopTransients(8) }
                     SmallDeckButton(
@@ -568,6 +593,7 @@ fun DeckPanel(
                         val idx = row * 4 + col
                         val padColor = PadColors[idx % PadColors.size]
                         val isActive = deck.activePadIndex == idx
+                        val isSelectedForSave = selectedPadForSave == idx
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -578,8 +604,8 @@ fun DeckPanel(
                                     else Color(0xFF1A1F30)
                                 )
                                 .border(
-                                    width = if (isActive) 2.dp else 1.dp,
-                                    color = padColor,
+                                    width = if (isActive || isSelectedForSave) 2.dp else 1.dp,
+                                    color = if (isActive) padColor else if (isSelectedForSave) padColor else padColor.copy(alpha = 0.55f),
                                     shape = RoundedCornerShape(8.dp)
                                 )
                                 .clickable {
@@ -594,6 +620,15 @@ fun DeckPanel(
                                 .padding(6.dp),
                             contentAlignment = Alignment.Center
                         ) {
+                            if (isSelectedForSave) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(6.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(CdjGreen)
+                                )
+                            }
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
                                     text = "PAD ${idx + 1}",
